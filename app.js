@@ -213,13 +213,18 @@
       headers: headers,
       body: opts.body
     }).then(res => {
-      if (!res.ok) {
-        return res.text().then(t => {
-          throw new Error('Supabase ' + res.status + ': ' + String(t).slice(0, 200));
-        });
-      }
-      if (res.status === 204) return null;
-      return res.json();
+      return res.text().then(text => {
+        if (!res.ok) {
+          throw new Error('Supabase ' + res.status + ': ' + String(text).slice(0, 200));
+        }
+        // PostgREST returns 201 with an empty body for `return=minimal`.
+        if (!text) return null;
+        try {
+          return JSON.parse(text);
+        } catch (e) {
+          throw new Error('Supabase returned invalid JSON: ' + String(text).slice(0, 200));
+        }
+      });
     });
   }
 
