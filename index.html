@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>WTC 40K Pairing Matrix</title>
-  <link rel="stylesheet" href="styles.css?v=20261218-4" />
+  <link rel="stylesheet" href="styles.css?v=20261218-7" />
 </head>
 <body>
   <div class="app-shell">
@@ -366,6 +366,28 @@
           </div>
         </div>
 
+        <div class="panel" id="shared-panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Shared team (live)</h3>
+              <p class="panel-sub">Captain publishes rosters and gets player links. Players open their link and ratings sync automatically.</p>
+            </div>
+            <span class="shared-status" id="shared-status">Local browser only</span>
+          </div>
+          <div class="panel-body">
+            <div class="shared-row">
+              <label class="field field-inline field-grow">
+                <span class="field-label">Team code</span>
+                <input id="shared-team-code" class="input" type="text" placeholder="e.g. wtc-nightowls" />
+              </label>
+              <button class="btn btn-secondary" id="shared-connect-btn" type="button">Connect / open team</button>
+              <button class="btn btn-primary" id="shared-publish-btn" type="button">Publish rosters</button>
+            </div>
+            <p class="data-note" id="shared-message" aria-live="polite"></p>
+            <div class="shared-links" id="shared-links"></div>
+          </div>
+        </div>
+
         <div class="panel-grid">
           <div class="panel">
             <div class="panel-header">
@@ -437,7 +459,8 @@
     </div>
   </div>
 
-  <script src="app.js?v=20261218-4"></script>
+  <script src="config.js?v=20261218-7"></script>
+  <script src="app.js?v=20261218-7"></script>
 </body>
 </html>
 

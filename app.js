@@ -85,6 +85,31 @@
   let state = loadState();
   let saveTimer = null;
 
+  // Live shared mode (Supabase). Off unless a team code and config are present.
+  const shared = {
+    enabled: false,
+    teamCode: '',
+    role: 'local',        // 'captain' | 'player' | 'local'
+    playerKey: '',
+    ready: false,
+    message: '',
+    messageIsError: false,
+    suppressWrites: false,
+    pollTimer: null,
+    writeTimer: null,
+    publishTimer: null,
+    lastPlayersHash: '',
+    lastPlayerHash: '',
+    lastTeamHash: ''
+  };
+  const SUPABASE = (window.WTC_SHARED_CONFIG && typeof window.WTC_SHARED_CONFIG === 'object')
+    ? window.WTC_SHARED_CONFIG
+    : {};
+
+  function supabaseKey() {
+    return String(SUPABASE.supabasePublishableKey || SUPABASE.supabaseAnonKey || '');
+  }
+
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -156,7 +181,7 @@
     el.classList.add('saving');
     el.querySelector('.save-text').textContent = 'Saving...';
   }
-  function touch() { showSaving(); persist(); }
+  function touch() { showSaving(); persist(); queueSharedWrite(); queueSharedPublish(); }
 
   // -------------------- Helpers --------------------
   function $(id) { return document.getElementById(id); }
@@ -164,6 +189,381 @@
     return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   }
   function uid() { return 'r' + Math.random().toString(36).slice(2, 8); }
+
+  // -------------------- Shared database (Supabase REST) --------------------
+  function supabaseConfigured() {
+    return !!(SUPABASE.supabaseUrl && supabaseKey());
+  }
+
+  function sbFetch(path, opts) {
+    opts = opts || {};
+    const key = supabaseKey();
+    const headers = {
+      apikey: key,
+      'Content-Type': 'application/json'
+    };
+    // Legacy anon keys are JWTs and are typically sent in both headers.
+    // New sb_publishable_ keys are not JWTs, so only put them in apikey.
+    if (/^eyJ/.test(key)) headers.Authorization = 'Bearer ' + key;
+    if (opts.prefer) headers.Prefer = opts.prefer;
+    if (opts.headers) Object.assign(headers, opts.headers);
+    const base = String(SUPABASE.supabaseUrl).replace(/\/+$/, '');
+    return fetch(base + '/rest/v1/' + path, {
+      method: opts.method || 'GET',
+      headers: headers,
+      body: opts.body
+    }).then(res => {
+      if (!res.ok) {
+        return res.text().then(t => {
+          throw new Error('Supabase ' + res.status + ': ' + String(t).slice(0, 200));
+        });
+      }
+      if (res.status === 204) return null;
+      return res.json();
+    });
+  }
+
+  function slotFromPlayerKey(key) {
+    const m = /^p(\d+)$/i.exec(String(key || ''));
+    return m ? Math.max(0, Number(m[1]) - 1) : 0;
+  }
+  function playerKeyForSlot(slot) { return 'p' + (Number(slot) + 1); }
+
+  function sanitizeMatrix(matrix) {
+    const out = {};
+    if (!matrix || typeof matrix !== 'object') return out;
+    Object.entries(matrix).forEach(pair => {
+      const faction = String(pair[0] || '').trim();
+      if (!faction) return;
+      const e = pair[1];
+      out[faction] = {
+        rating: e && typeof e.rating === 'string' ? e.rating : '',
+        notes: e && typeof e.notes === 'string' ? e.notes : ''
+      };
+    });
+    return out;
+  }
+
+  function sharedHash(value) {
+    try { return JSON.stringify(value); }
+    catch (e) { return String(value); }
+  }
+
+  function setSharedStatus(msg, isError) {
+    const el = $('shared-status');
+    if (!el) return;
+    el.textContent = msg;
+    el.className = 'shared-status' + (isError ? ' error' : (msg === 'Connected' || msg.indexOf('Synced') === 0 ? ' ok' : ''));
+  }
+
+  function setSharedMessage(msg, isError) {
+    shared.message = msg || '';
+    shared.messageIsError = !!isError;
+    const el = $('shared-message');
+    if (!el) return;
+    el.textContent = shared.message;
+    el.className = 'data-note ' + (isError ? 'error' : 'success');
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+    } else {
+      fallbackCopy(text);
+    }
+  }
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) { /* clipboard unavailable */ }
+    ta.remove();
+  }
+
+  function teamBaseUrl() {
+    return location.href.split('?')[0].split('#')[0];
+  }
+
+  function readSharedParams() {
+    const params = new URLSearchParams(location.search);
+    shared.teamCode = (params.get('team') || SUPABASE.teamCode || '').trim();
+    if (!shared.teamCode) {
+      shared.enabled = false;
+      shared.role = 'local';
+      return;
+    }
+    if (!supabaseConfigured()) {
+      shared.enabled = false;
+      shared.role = 'local';
+      setSharedMessage('A team link was opened, but Supabase is not configured. Add your URL and anon key to config.js.', true);
+      return;
+    }
+    shared.enabled = true;
+    shared.playerKey = (params.get('player') || '').trim();
+    shared.role = (!shared.playerKey || params.get('role') === 'captain') ? 'captain' : 'player';
+    if (shared.role === 'player') {
+      state.activePlayerSlot = slotFromPlayerKey(shared.playerKey);
+    }
+  }
+
+  function applyTeamRow(row) {
+    if (!row) return;
+    shared.suppressWrites = true;
+    state.format = row.format === 8 ? 8 : 5;
+    if (Array.isArray(row.factions) && row.factions.length > 0) {
+      state.factions = row.factions.map(f => String(f || '').trim()).filter(Boolean);
+    }
+    state.scale = normalizeScale(row.scale);
+    state.myTeam = normalizeTeam(row.my_team, state.format, 'A');
+    state.oppTeam = normalizeTeam(row.opp_team, state.format, 'B', true);
+    clampSlot();
+    if (shared.role === 'player') state.activePlayerSlot = slotFromPlayerKey(shared.playerKey);
+    touch();
+    shared.suppressWrites = false;
+  }
+
+  async function loadSharedTeam(silent) {
+    if (!shared.enabled) return;
+    try {
+      const rows = await sbFetch('teams?select=*&team_code=eq.' + encodeURIComponent(shared.teamCode));
+      const row = rows && rows[0];
+      if (!row) {
+        if (shared.role === 'captain') await publishSharedTeam(true);
+        return;
+      }
+      const h = sharedHash([row.format, row.factions, row.scale, row.my_team, row.opp_team, row.updated_at]);
+      if (h === shared.lastTeamHash) return;
+      shared.lastTeamHash = h;
+      applyTeamRow(row);
+      if (!silent) setSharedStatus('Team loaded');
+      renderAll();
+    } catch (e) {
+      if (!silent) setSharedStatus('Load failed', true);
+      console.warn('Shared team load failed', e);
+    }
+  }
+
+  async function loadSharedPlayer(silent) {
+    if (!shared.enabled || shared.role !== 'player') return;
+    try {
+      const path = 'player_matrices?select=*&team_code=eq.' + encodeURIComponent(shared.teamCode) +
+        '&player_key=eq.' + encodeURIComponent(shared.playerKey);
+      const rows = await sbFetch(path);
+      const row = rows && rows[0];
+      if (!row) return;
+      const h = sharedHash([row.player_name, row.army, row.matrix, row.updated_at]);
+      if (h === shared.lastPlayerHash) return;
+      shared.lastPlayerHash = h;
+      const slot = slotFromPlayerKey(shared.playerKey);
+      shared.suppressWrites = true;
+      if (row.player_name) state.myTeam[slot].name = row.player_name;
+      if (row.army) state.myTeam[slot].army = row.army;
+      state.matrices[slot] = sanitizeMatrix(row.matrix);
+      touch();
+      shared.suppressWrites = false;
+      renderAll();
+      if (!silent) setSharedStatus('Matrix loaded');
+    } catch (e) {
+      if (!silent) setSharedStatus('Load failed', true);
+      console.warn('Shared player load failed', e);
+    }
+  }
+
+  async function refreshSharedPlayers(silent) {
+    if (!shared.enabled || shared.role !== 'captain') return;
+    try {
+      const rows = await sbFetch('player_matrices?select=*&team_code=eq.' + encodeURIComponent(shared.teamCode));
+      const h = sharedHash(rows || []);
+      if (h === shared.lastPlayersHash) return;
+      shared.lastPlayersHash = h;
+      shared.suppressWrites = true;
+      (rows || []).forEach(row => {
+        const slot = slotFromPlayerKey(row.player_key);
+        if (slot < 0 || slot >= state.format) return;
+        if (row.player_name) state.myTeam[slot].name = row.player_name;
+        if (row.army) state.myTeam[slot].army = row.army;
+        state.matrices[slot] = sanitizeMatrix(row.matrix);
+      });
+      touch();
+      shared.suppressWrites = false;
+      renderAll();
+      if (!silent) setSharedStatus('Updated ' + new Date().toLocaleTimeString());
+    } catch (e) {
+      if (!silent) setSharedStatus('Sync failed', true);
+      console.warn('Shared players refresh failed', e);
+    }
+  }
+
+  async function writeSharedPlayer() {
+    if (!shared.enabled || shared.role !== 'player') return;
+    const slot = shared.playerKey ? slotFromPlayerKey(shared.playerKey) : state.activePlayerSlot;
+    const key = shared.playerKey || playerKeyForSlot(slot);
+    const p = state.myTeam[slot] || {};
+    const payload = {
+      team_code: shared.teamCode,
+      player_key: key,
+      player_name: p.name || '',
+      army: p.army || '',
+      matrix: sanitizeMatrix(getMatrix(slot)),
+      updated_at: new Date().toISOString()
+    };
+    try {
+      await sbFetch('player_matrices', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=minimal',
+        body: JSON.stringify(payload)
+      });
+      shared.lastPlayerHash = sharedHash([payload.player_name, payload.army, payload.matrix, payload.updated_at]);
+      setSharedStatus('Synced ' + new Date().toLocaleTimeString());
+    } catch (e) {
+      setSharedStatus('Sync failed', true);
+      console.warn('Shared player write failed', e);
+    }
+  }
+
+  async function publishSharedTeam(silent) {
+    if (!shared.enabled) return;
+    const payload = {
+      team_code: shared.teamCode,
+      format: state.format,
+      factions: [...state.factions],
+      scale: JSON.parse(JSON.stringify(state.scale)),
+      my_team: JSON.parse(JSON.stringify(state.myTeam)),
+      opp_team: JSON.parse(JSON.stringify(state.oppTeam)),
+      updated_at: new Date().toISOString()
+    };
+    try {
+      await sbFetch('teams', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=minimal',
+        body: JSON.stringify(payload)
+      });
+      shared.lastTeamHash = sharedHash([payload.format, payload.factions, payload.scale, payload.my_team, payload.opp_team, payload.updated_at]);
+      if (!silent) {
+        setSharedStatus('Published');
+        setSharedMessage('Rosters published. Send a player link from the list below.', false);
+        renderSharedPanel();
+      }
+    } catch (e) {
+      if (!silent) {
+        setSharedStatus('Publish failed', true);
+        setSharedMessage(e.message, true);
+      }
+      console.warn('Shared team publish failed', e);
+    }
+  }
+
+  function startSharedPolling() {
+    if (!shared.enabled) return;
+    clearInterval(shared.pollTimer);
+    shared.pollTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (shared.role === 'captain') refreshSharedPlayers(true);
+      else { loadSharedTeam(true); loadSharedPlayer(true); }
+    }, 6000);
+  }
+
+  function queueSharedWrite() {
+    if (!shared.enabled || shared.role !== 'player' || shared.suppressWrites) return;
+    clearTimeout(shared.writeTimer);
+    setSharedStatus('Saving...');
+    shared.writeTimer = setTimeout(writeSharedPlayer, 500);
+  }
+
+  function queueSharedPublish() {
+    if (!shared.enabled || shared.role !== 'captain' || shared.suppressWrites) return;
+    clearTimeout(shared.publishTimer);
+    shared.publishTimer = setTimeout(() => publishSharedTeam(true), 700);
+  }
+
+  function sharedLinksHtml() {
+    if (!shared.enabled) return '<p class="data-note">Enter a team code and connect to generate player links.</p>';
+    const base = teamBaseUrl();
+    const params = 'team=' + encodeURIComponent(shared.teamCode);
+    const captainUrl = base + '?' + params + '&role=captain';
+    let html = '<div class="shared-link"><span class="shared-link-name">Captain</span><code>' + esc(captainUrl) + '</code>' +
+      '<button class="btn btn-ghost btn-small" type="button" data-copy-link="' + esc(captainUrl) + '">Copy</button></div>';
+    for (let i = 0; i < state.format; i++) {
+      const key = playerKeyForSlot(i);
+      const url = base + '?' + params + '&player=' + encodeURIComponent(key);
+      const p = state.myTeam[i] || {};
+      const name = p.name || ('Player ' + (i + 1));
+      html += '<div class="shared-link"><span class="shared-link-name">' + esc(name) + ' (Slot ' + (i + 1) + ')</span><code>' + esc(url) + '</code>' +
+        '<button class="btn btn-ghost btn-small" type="button" data-copy-link="' + esc(url) + '">Copy</button></div>';
+    }
+    return html;
+  }
+
+  function renderSharedPanel() {
+    const codeInput = $('shared-team-code');
+    if (!codeInput) return;
+    if (!codeInput.value) codeInput.value = shared.teamCode;
+    const status = shared.enabled ? (shared.ready ? 'Connected' : 'Connecting...') : 'Local browser only';
+    setSharedStatus(status, shared.messageIsError);
+    const el = $('shared-message');
+    if (el) {
+      el.textContent = shared.message || (shared.enabled
+        ? (shared.role === 'captain'
+            ? 'Captain mode: player matrices sync into this browser automatically.'
+            : 'Player mode: ' + shared.playerKey + '. Your ratings sync automatically.')
+        : 'Add Supabase settings to config.js, then choose a team code and connect.');
+      el.className = 'data-note ' + (shared.messageIsError ? 'error' : 'success');
+    }
+    $('shared-links').innerHTML = sharedLinksHtml();
+    $('shared-publish-btn').disabled = !shared.enabled || shared.role !== 'captain';
+    $('shared-connect-btn').textContent = shared.enabled ? 'Reconnect' : 'Connect / open team';
+  }
+
+  function bindSharedEvents() {
+    const connect = $('shared-connect-btn');
+    if (!connect) return;
+    connect.addEventListener('click', () => {
+      const code = ($('shared-team-code').value || '').trim().toLowerCase().replace(/[^a-z0-9-_]+/g, '-');
+      if (!code) { setSharedMessage('Enter a team code.', true); return; }
+      if (!supabaseConfigured()) {
+        setSharedMessage('Add supabaseUrl and supabaseAnonKey to config.js first.', true);
+        return;
+      }
+      shared.teamCode = code;
+      shared.enabled = true;
+      shared.role = 'captain';
+      shared.playerKey = '';
+      shared.ready = false;
+      shared.lastPlayersHash = '';
+      shared.lastPlayerHash = '';
+      shared.lastTeamHash = '';
+      setSharedMessage('', false);
+      try {
+        const url = new URL(location.href);
+        url.searchParams.set('team', code);
+        url.searchParams.set('role', 'captain');
+        url.searchParams.delete('player');
+        history.replaceState(null, '', url.toString());
+      } catch (e) { /* file URLs may disallow history changes */ }
+      renderSharedPanel();
+      (async () => {
+        await loadSharedTeam(false);
+        await publishSharedTeam(false);
+        await refreshSharedPlayers(false);
+        shared.ready = true;
+        startSharedPolling();
+        setSharedStatus('Connected');
+        renderAll();
+        renderSharedPanel();
+      })();
+    });
+
+    $('shared-publish-btn').addEventListener('click', () => publishSharedTeam(false));
+    $('shared-links').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-copy-link]');
+      if (!btn) return;
+      copyText(btn.getAttribute('data-copy-link'));
+      setSharedMessage('Link copied.', false);
+    });
+  }
 
   function getScaleById(id) { return state.scale.find(r => r.id === id) || null; }
   function scoreForRating(id) {
@@ -266,6 +666,7 @@
 
   function renderPlayerIdentity() {
     const slotSel = $('player-slot-select');
+    slotSel.disabled = shared.enabled && shared.role === 'player';
     slotSel.innerHTML = '';
     for (let i = 0; i < state.format; i++) {
       const p = state.myTeam[i];
@@ -1169,6 +1570,7 @@
     renderFormatToggle();
     renderRosterEditors();
     renderFactionList();
+    renderSharedPanel();
   }
 
   function renderFormatToggle() {
@@ -1548,11 +1950,13 @@
   }
 
   function init() {
+    readSharedParams();
     bindNav();
     bindPlayerEvents();
     bindSimulatorEvents();
     bindSetupEvents();
     bindScaleModal();
+    bindSharedEvents();
     // initial render
     $('pill-format').textContent = state.format + '-man';
     renderPlayer();
@@ -1560,6 +1964,24 @@
     renderSetup();
     resetSimulator();
     showView('player-view');
+
+    if (shared.enabled) {
+      renderSharedPanel();
+      (async () => {
+        await loadSharedTeam(false);
+        if (shared.role === 'captain') {
+          await refreshSharedPlayers(false);
+        } else {
+          await loadSharedPlayer(false);
+        }
+        shared.ready = true;
+        setSharedStatus('Connected');
+        startSharedPolling();
+        renderAll();
+        renderSharedPanel();
+        showView(shared.role === 'captain' ? 'captain-view' : 'player-view');
+      })();
+    }
   }
 
   if (document.readyState === 'loading') {
