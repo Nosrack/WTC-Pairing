@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <title>WTC 40K Pairing Matrix</title>
+  <link rel="stylesheet" href="styles.css?v=20261218-4" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/>
+            <circle cx="12" cy="12" r="3.5"/>
+          </svg>
+        </div>
+        <div>
+          <p class="brand-kicker">Warhammer 40,000 · 11th Edition</p>
+          <h1 class="brand-title">WTC Pairing Matrix</h1>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Main views">
+        <button class="nav-item active" data-view="player-view">
+          <span class="nav-icon">◎</span><span class="nav-label">Player matrix</span>
+          <span class="nav-desc">Your matchups</span>
+        </button>
+        <button class="nav-item" data-view="captain-view">
+          <span class="nav-icon">▣</span><span class="nav-label">Captain dashboard</span>
+          <span class="nav-desc">Team overview</span>
+        </button>
+        <button class="nav-item" data-view="simulator-view">
+          <span class="nav-icon">⇄</span><span class="nav-label">Pairing simulator</span>
+          <span class="nav-desc">WTC-style practice</span>
+        </button>
+        <button class="nav-item" data-view="setup-view">
+          <span class="nav-icon">⚙</span><span class="nav-label">Team setup</span>
+          <span class="nav-desc">Rosters &amp; settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="team-size-pill" id="team-size-pill">
+          <span class="pill-label">Format</span>
+          <span class="pill-value" id="pill-format">5-man</span>
+        </div>
+        <a class="external-link" href="https://stat-check.com/the-meta" target="_blank" rel="noopener noreferrer" title="Open Stat Check meta dashboard for matchup context">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          <span>Stat Check meta dashboard</span>
+        </a>
+        <p class="sidebar-note">Use meta data as context. Your matrix should reflect your lists, terrain, mission pack, and player skill.</p>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <p class="page-kicker" id="page-kicker">Player view</p>
+          <h2 class="page-title" id="page-title">Your matchup matrix</h2>
+          <p class="page-subtitle" id="page-subtitle">Rate how your army fares into the field. Your captain uses this for pairings.</p>
+        </div>
+        <div class="topbar-right">
+          <div class="save-indicator" id="save-indicator" aria-live="polite">
+            <span class="save-dot"></span>
+            <span class="save-text">Saved locally</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- PLAYER VIEW -->
+      <section class="view active" id="player-view">
+        <div class="panel-grid">
+          <div class="panel panel-identity">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Your identity</h3>
+                <p class="panel-sub">Pick your player slot and army. Ratings save to this slot.</p>
+              </div>
+            </div>
+            <div class="panel-body identity-row">
+              <label class="field">
+                <span class="field-label">Player slot</span>
+                <select id="player-slot-select" class="input"></select>
+              </label>
+              <label class="field">
+                <span class="field-label">Player name</span>
+                <input id="player-name-input" class="input" type="text" placeholder="Your name" />
+              </label>
+              <label class="field">
+                <span class="field-label">Your army / faction</span>
+                <select id="player-army-select" class="input"></select>
+              </label>
+            </div>
+          </div>
+
+          <div class="panel panel-legend">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Rating scale</h3>
+                <p class="panel-sub">Used across player matrices and the simulator.</p>
+              </div>
+              <button class="btn btn-ghost btn-small" id="edit-scale-btn" type="button">Edit scores</button>
+            </div>
+            <div class="panel-body">
+              <div class="legend" id="legend-display"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Matchup matrix <span class="muted" id="matrix-owner-label"></span></h3>
+              <p class="panel-sub">Rate your matchup into each army in the game. Leave blank if unknown.</p>
+            </div>
+            <div class="panel-header-actions">
+              <label class="field field-inline">
+                <span class="field-label">Filter</span>
+                <input id="matrix-filter" class="input input-compact" type="text" placeholder="Search army..." />
+              </label>
+              <button class="btn btn-ghost btn-small" id="export-player-btn" type="button">Export my player</button>
+              <button class="btn btn-ghost btn-small" id="clear-matrix-btn" type="button">Clear my ratings</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="matrix-table-wrap">
+              <table class="matrix-table" id="player-matrix-table">
+                <thead>
+                  <tr>
+                    <th class="col-army">Opponent army</th>
+                    <th class="col-rating">Your rating</th>
+                    <th class="col-score">Score</th>
+                    <th class="col-notes">Notes (optional)</th>
+                  </tr>
+                </thead>
+                <tbody id="player-matrix-body">
+                  <!-- rows rendered by JS -->
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CAPTAIN VIEW -->
+      <section class="view" id="captain-view">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Team overview</h3>
+              <p class="panel-sub">Every player on your team and their matrix coverage against the opposing roster.</p>
+            </div>
+            <div class="panel-header-actions">
+              <label class="field field-inline">
+                <span class="field-label">Show vs. team</span>
+                <select id="captain-opponent-team" class="input input-compact">
+                  <option value="opponent">Opponent roster</option>
+                  <option value="all">All factions</option>
+                </select>
+              </label>
+              <a class="btn btn-ghost btn-small" href="https://stat-check.com/the-meta" target="_blank" rel="noopener noreferrer">Open Stat Check ↗</a>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="team-cards" id="captain-team-cards">
+              <!-- rendered by JS -->
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Team matrix vs. opponent roster</h3>
+              <p class="panel-sub">Rows are your players. Columns are the opposing team's armies. Colors reflect the player's rating.</p>
+            </div>
+            <div class="panel-header-actions">
+              <span class="meta-note">Source: your players' matrices</span>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="matrix-table-wrap">
+              <table class="matrix-table matrix-table-compact" id="captain-matrix-table">
+                <!-- rendered by JS -->
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SIMULATOR VIEW -->
+      <section class="view" id="simulator-view">
+        <div class="panel-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">WTC pairing simulator</h3>
+                <p class="panel-sub">Practice the defender/attacker offer flow. In <strong>Practice vs AI</strong> you play your team while the app runs the opponent and picks matchups adversarially using your matrix. In <strong>Two-captain</strong> both sides are entered manually.</p>
+              </div>
+              <div class="panel-header-actions">
+                <div class="sim-mode-toggle" id="sim-mode-toggle" role="group" aria-label="Simulator mode">
+                  <button class="sim-mode-btn active" data-mode="practice" type="button">Practice vs AI</button>
+                  <button class="sim-mode-btn" data-mode="manual" type="button">Two-captain</button>
+                </div>
+                <button class="btn btn-ghost btn-small" id="sim-reset-btn" type="button">Reset round</button>
+                <button class="btn btn-ghost btn-small" id="sim-reset-all-btn" type="button">Reset all</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="sim-layout">
+                <div class="sim-rosters">
+                  <div class="sim-roster">
+                    <p class="sim-roster-label">Your team</p>
+                    <div id="sim-team-a" class="sim-roster-list"></div>
+                  </div>
+                  <div class="sim-roster">
+                    <p class="sim-roster-label">Opponent team</p>
+                    <div id="sim-team-b" class="sim-roster-list"></div>
+                  </div>
+                </div>
+                <div class="sim-controls">
+                  <div class="sim-round-badge">Round <span id="sim-round-num">1</span> of <span id="sim-round-total">2</span><span class="sim-stage-badge" id="sim-stage-badge">Step 1 of 3</span></div>
+                  <p class="sim-instruction" id="sim-instruction">Pick your defender. The AI picks its defender at the same time and reveals it after you commit.</p>
+
+                  <div class="sim-step">
+                    <p class="sim-step-label"><span class="step-num">1</span> Defenders (simultaneous)</p>
+                    <div class="sim-step-fields">
+                      <label class="field" id="sim-a-defender-field">
+                        <span class="field-label">Your defender</span>
+                        <select id="sim-a-defender" class="input"></select>
+                      </label>
+                      <label class="field" id="sim-b-defender-field">
+                        <span class="field-label">Opponent defender <span class="ai-tag" id="ai-tag-defender">AI hidden</span></span>
+                        <select id="sim-b-defender" class="input"></select>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="sim-step">
+                    <p class="sim-step-label"><span class="step-num">2</span> Attacker offers (2 each)</p>
+                    <div class="sim-step-fields">
+                      <label class="field" id="sim-a-offers-field">
+                        <span class="field-label">You offer into their defender (2)</span>
+                        <div class="multi-select" id="sim-a-offers">
+                          <select id="sim-a-offer-1" class="input"></select>
+                          <select id="sim-a-offer-2" class="input"></select>
+                        </div>
+                      </label>
+                      <label class="field" id="sim-b-offers-field">
+                        <span class="field-label">They offer into your defender (2) <span class="ai-tag" id="ai-tag-offers">AI hidden</span></span>
+                        <div class="multi-select" id="sim-b-offers">
+                          <select id="sim-b-offer-1" class="input"></select>
+                          <select id="sim-b-offer-2" class="input"></select>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="sim-step">
+                    <p class="sim-step-label"><span class="step-num">3</span> Selections (each coach picks which attacker they receive)</p>
+                    <div class="sim-step-fields">
+                      <label class="field" id="sim-a-accept-field">
+                        <span class="field-label">You accept from their offers</span>
+                        <select id="sim-a-accept" class="input"></select>
+                      </label>
+                      <label class="field" id="sim-b-accept-field">
+                        <span class="field-label">They accept from your offers <span class="ai-tag">AI decides</span></span>
+                        <select id="sim-b-accept" class="input"></select>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="sim-actions">
+                    <button class="btn btn-primary" id="sim-lock-btn" type="button">Reveal defenders</button>
+                    <p class="sim-error" id="sim-error" aria-live="polite"></p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Pairings result</h3>
+                <p class="panel-sub">Locked pairings and estimated outlook based on your team's matrices.</p>
+              </div>
+              <div class="panel-header-actions">
+                <div class="sim-score" id="sim-total-score">Projected: <strong>—</strong></div>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="pairings-list" id="pairings-list">
+                <p class="empty-state">No pairings locked yet. Complete a round to see results.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Aggregate optimizer (reference)</h3>
+              <p class="panel-sub">The best complete assignment by total matrix score. This is a heuristic, not a full WTC sequence prediction.</p>
+            </div>
+            <div class="panel-header-actions">
+              <button class="btn btn-ghost btn-small" id="run-optimizer-btn" type="button">Calculate best assignment</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div id="optimizer-result" class="optimizer-result">
+              <p class="empty-state">Click "Calculate best assignment" to see the highest-scoring full pairing.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+      <!-- SETUP VIEW -->
+      <section class="view" id="setup-view">
+        <div class="panel-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Team format</h3>
+                <p class="panel-sub">Choose 5-man or 8-man. Switching formats resizes rosters (existing data is kept where possible).</p>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="format-toggle" id="format-toggle">
+                <button class="format-option" data-format="5" type="button">
+                  <span class="format-num">5</span>
+                  <span class="format-label">5-man team</span>
+                  <span class="format-desc">2 pairing rounds + 1 auto-pair</span>
+                </button>
+                <button class="format-option" data-format="8" type="button">
+                  <span class="format-num">8</span>
+                  <span class="format-label">8-man team</span>
+                  <span class="format-desc">3 pairing rounds + 2 auto-paired</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Data</h3>
+                <p class="panel-sub">Your matrices are saved in this browser. Export to share with your captain.</p>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="data-actions">
+                <button class="btn btn-secondary" id="export-btn" type="button">Export team JSON</button>
+                <label class="btn btn-secondary file-label">
+                  Import JSON (team or player)
+                  <input type="file" id="import-input" accept=".json,application/json" hidden />
+                </label>
+                <button class="btn btn-ghost" id="reset-data-btn" type="button">Reset to defaults</button>
+              </div>
+              <p class="data-note" id="import-status" aria-live="polite"></p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Your team roster</h3>
+                <p class="panel-sub">Players on your team. Each player gets their own matrix.</p>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="roster-editor" id="my-team-roster"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Opponent roster</h3>
+                <p class="panel-sub">The opposing team's players/armies for this matchup.</p>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="roster-editor" id="opponent-team-roster"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h3 class="panel-title">Faction list (11th Edition)</h3>
+              <p class="panel-sub">The armies available in the matrix. Add or remove to match your event's faction pool.</p>
+            </div>
+            <div class="panel-header-actions">
+              <button class="btn btn-ghost btn-small" id="restore-factions-btn" type="button">Restore default factions</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="faction-add-row">
+              <label class="field field-inline field-grow">
+                <span class="field-label">Add faction</span>
+                <input id="new-faction-input" class="input" type="text" placeholder="e.g. Imperial Knights" />
+              </label>
+              <button class="btn btn-secondary" id="add-faction-btn" type="button">Add</button>
+            </div>
+            <div class="faction-list" id="faction-list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-overlay" id="scale-modal" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="scale-modal-title">
+      <div class="modal-header">
+        <div>
+          <p class="page-kicker">Settings</p>
+          <h3 class="modal-title" id="scale-modal-title">Rating scale</h3>
+          <p class="panel-sub">Adjust the labels and score values used by the matrix and optimizer.</p>
+        </div>
+        <button class="btn btn-ghost btn-small" id="scale-modal-close" type="button" aria-label="Close">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="scale-editor" id="scale-editor"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="scale-reset-btn" type="button">Reset defaults</button>
+        <button class="btn btn-primary" id="scale-save-btn" type="button">Save scale</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js?v=20261218-4"></script>
+</body>
+</html>
+
+
+
+
+

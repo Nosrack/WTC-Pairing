@@ -1,0 +1,1573 @@
+﻿/* WTC 40K Pairing Matrix - 11th Edition
+ * Vanilla JS, no dependencies. Data persisted to localStorage.
+ */
+(() => {
+  'use strict';
+
+  // -------------------- Constants --------------------
+  const STORAGE_KEY = 'wtc40k_pairing_matrix_v1';
+
+  const DEFAULT_FACTIONS = [
+    'Adepta Sororitas',
+    'Adeptus Custodes',
+    'Adeptus Mechanicus',
+    'Aeldari',
+    'Agents of the Imperium',
+    'Astra Militarum',
+    'Black Templars',
+    'Blood Angels',
+    'Chaos Daemons',
+    'Chaos Knights',
+    'Chaos Space Marines',
+    'Dark Angels',
+    'Death Guard',
+    'Deathwatch',
+    'Drukhari',
+    'Emperor\'s Children',
+    'Genestealer Cults',
+    'Grey Knights',
+    'Imperial Knights',
+    'Leagues of Votann',
+    'Necrons',
+    'Orks',
+    'Space Marines',
+    'Space Wolves',
+    'T\'au Empire',
+    'Thousand Sons',
+    'Tyranids',
+    'World Eaters'
+  ];
+
+  const DEFAULT_SCALE = [
+    { id: 'booyah',   label: 'Booyah (extremely favorable)', score: 3,  className: 'booyah' },
+    { id: 'good',     label: 'Favorable',                    score: 2,  className: 'good' },
+    { id: 'draw',     label: 'Drawish',                      score: 0,  className: 'draw' },
+    { id: 'volatile', label: 'Volatile',                     score: 0,  className: 'volatile' },
+    { id: 'bad',      label: 'Bad',                          score: -2, className: 'bad' }
+  ];
+
+  function defaultTeam(prefix, n) {
+    const arr = [];
+    for (let i = 0; i < n; i++) {
+      arr.push({
+        name: `Player ${prefix}${i + 1}`,
+        army: DEFAULT_FACTIONS[i % DEFAULT_FACTIONS.length]
+      });
+    }
+    return arr;
+  }
+
+  function defaultOpponent(n) {
+    // A plausible opposing roster
+    const picks = ['Necrons', 'Aeldari', 'Grey Knights', "T'au Empire", 'Adeptus Custodes', 'Chaos Space Marines', 'World Eaters', 'Tyranids'];
+    const arr = [];
+    for (let i = 0; i < n; i++) {
+      arr.push({ name: `Opponent ${i + 1}`, army: picks[i % picks.length] });
+    }
+    return arr;
+  }
+
+  function defaultState() {
+    return {
+      version: 1,
+      format: 5,
+      factions: [...DEFAULT_FACTIONS],
+      myTeam: defaultTeam('A', 5),
+      oppTeam: defaultOpponent(5),
+      // matrices[slotIndex][factionName] = { rating: id|null, notes: string }
+      matrices: {},
+      scale: JSON.parse(JSON.stringify(DEFAULT_SCALE)),
+      activePlayerSlot: 0
+    };
+  }
+
+  // -------------------- State --------------------
+  let state = loadState();
+  let saveTimer = null;
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultState();
+      const parsed = JSON.parse(raw);
+      return migrateState(parsed);
+    } catch (e) {
+      console.warn('Failed to load state, using defaults', e);
+      return defaultState();
+    }
+  }
+
+  function migrateState(s) {
+    const d = defaultState();
+    if (!s || typeof s !== 'object') return d;
+    s.version = 1;
+    s.format = (s.format === 8 ? 8 : 5);
+    if (!Array.isArray(s.factions) || s.factions.length === 0) s.factions = [...DEFAULT_FACTIONS];
+    s.factions = s.factions.map(x => String(x).trim()).filter(Boolean);
+    s.myTeam = normalizeTeam(s.myTeam, s.format, 'A');
+    s.oppTeam = normalizeTeam(s.oppTeam, s.format, 'B', true);
+    if (!s.matrices || typeof s.matrices !== 'object') s.matrices = {};
+    s.scale = normalizeScale(s.scale);
+    if (typeof s.activePlayerSlot !== 'number' || s.activePlayerSlot < 0 || s.activePlayerSlot >= s.format) s.activePlayerSlot = 0;
+    return s;
+  }
+
+  function normalizeTeam(team, n, prefix, isOpp) {
+    const out = Array.isArray(team) ? team.slice(0, n).map((p, i) => ({
+      name: (p && typeof p.name === 'string' && p.name.trim()) ? p.name : (isOpp ? `Opponent ${i+1}` : `Player ${prefix}${i+1}`),
+      army: (p && typeof p.army === 'string' && p.army.trim()) ? p.army : DEFAULT_FACTIONS[i % DEFAULT_FACTIONS.length]
+    })) : [];
+    while (out.length < n) {
+      const i = out.length;
+      out.push({
+        name: isOpp ? `Opponent ${i+1}` : `Player ${prefix}${i+1}`,
+        army: (isOpp ? defaultOpponent(n) : defaultTeam(prefix, n))[i].army
+      });
+    }
+    return out;
+  }
+
+  function normalizeScale(scale) {
+    if (!Array.isArray(scale) || scale.length === 0) return JSON.parse(JSON.stringify(DEFAULT_SCALE));
+    // keep known ids, allow custom ones
+    return scale.map((r, i) => ({
+      id: String(r.id || ('r' + i)),
+      label: String(r.label || 'Rating'),
+      score: Number.isFinite(Number(r.score)) ? Number(r.score) : 0,
+      className: String(r.className || 'draw')
+    }));
+  }
+
+  function persist() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); showSaved(); }
+      catch (e) { console.warn('Save failed', e); }
+    }, 150);
+  }
+
+  function showSaved() {
+    const el = document.getElementById('save-indicator');
+    el.classList.remove('saving');
+    el.querySelector('.save-text').textContent = 'Saved locally';
+  }
+  function showSaving() {
+    const el = document.getElementById('save-indicator');
+    el.classList.add('saving');
+    el.querySelector('.save-text').textContent = 'Saving...';
+  }
+  function touch() { showSaving(); persist(); }
+
+  // -------------------- Helpers --------------------
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  }
+  function uid() { return 'r' + Math.random().toString(36).slice(2, 8); }
+
+  function getScaleById(id) { return state.scale.find(r => r.id === id) || null; }
+  function scoreForRating(id) {
+    if (!id) return 0;
+    const r = getScaleById(id);
+    return r ? r.score : 0;
+  }
+  function ratingLabel(id) {
+    const r = getScaleById(id);
+    return r ? r.label : 'Unrated';
+  }
+  function ratingClass(id) {
+    const r = getScaleById(id);
+    return r ? r.className : 'unknown';
+  }
+
+  function getMatrix(slot) {
+    if (!state.matrices[slot]) state.matrices[slot] = {};
+    return state.matrices[slot];
+  }
+  function getMatrixEntry(slot, faction) {
+    const m = getMatrix(slot);
+    if (!m[faction]) m[faction] = { rating: '', notes: '' };
+    return m[faction];
+  }
+  function countRated(slot) {
+    const m = getMatrix(slot);
+    let n = 0;
+    for (const f of state.factions) { if (m[f] && m[f].rating) n++; }
+    return n;
+  }
+
+  function ensureFactionInAllMatrices(faction) {
+    // no-op: we lazily create entries
+  }
+
+  function clampSlot() {
+    if (state.activePlayerSlot < 0) state.activePlayerSlot = 0;
+    if (state.activePlayerSlot >= state.format) state.activePlayerSlot = state.format - 1;
+  }
+
+  function setFormat(n) {
+    const newN = (n === 8 ? 8 : 5);
+    if (newN === state.format) return;
+    const old = state.format;
+    state.format = newN;
+    state.myTeam = normalizeTeam(state.myTeam, newN, 'A');
+    state.oppTeam = normalizeTeam(state.oppTeam, newN, 'B', true);
+    clampSlot();
+    // matrices for extra slots just remain (harmless) / missing ones created lazily
+    resetSimulator();
+    touch();
+    renderAll();
+  }
+  // -------------------- Navigation --------------------
+  const VIEW_META = {
+    'player-view': {
+      kicker: 'Player view',
+      title: 'Your matchup matrix',
+      subtitle: 'Rate how your army fares into the field. Your captain uses this for pairings.'
+    },
+    'captain-view': {
+      kicker: 'Captain view',
+      title: 'Team dashboard',
+      subtitle: 'See every player\'s matrix against the opposing roster and spot gaps before pairings.'
+    },
+    'simulator-view': {
+      kicker: 'Captain tool',
+      title: 'Pairing simulator',
+      subtitle: 'Practice WTC-style defender/attacker pairings using your team\'s matrix scores.'
+    },
+    'setup-view': {
+      kicker: 'Setup',
+      title: 'Teams and format',
+      subtitle: 'Configure 5-man or 8-man rosters, factions, and import/export data.'
+    }
+  };
+
+  function showView(viewId) {
+    document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === viewId));
+    document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === viewId));
+    const meta = VIEW_META[viewId] || VIEW_META['player-view'];
+    $('page-kicker').textContent = meta.kicker;
+    $('page-title').textContent = meta.title;
+    $('page-subtitle').textContent = meta.subtitle;
+    // render on demand
+    if (viewId === 'captain-view') renderCaptain();
+    if (viewId === 'simulator-view') { renderSimulator(); renderOptimizerEmpty(); }
+    if (viewId === 'setup-view') renderSetup();
+    if (viewId === 'player-view') renderPlayer();
+  }
+
+  // -------------------- Player view --------------------
+  function renderPlayer() {
+    clampSlot();
+    renderPlayerIdentity();
+    renderLegend();
+    renderPlayerMatrix();
+  }
+
+  function renderPlayerIdentity() {
+    const slotSel = $('player-slot-select');
+    slotSel.innerHTML = '';
+    for (let i = 0; i < state.format; i++) {
+      const p = state.myTeam[i];
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `Slot ${i + 1}: ${p.name || ('Player ' + (i+1))}`;
+      if (i === state.activePlayerSlot) opt.selected = true;
+      slotSel.appendChild(opt);
+    }
+
+    const p = state.myTeam[state.activePlayerSlot];
+    $('player-name-input').value = p.name || '';
+    renderArmySelect($('player-army-select'), p.army, true);
+    $('matrix-owner-label').textContent = `— ${p.name || ('Player ' + (state.activePlayerSlot+1))}`;
+  }
+
+  function renderArmySelect(selectEl, value, includeBlank) {
+    const current = value || '';
+    selectEl.innerHTML = '';
+    if (includeBlank) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = 'Select an army...';
+      selectEl.appendChild(o);
+    }
+    // Ensure current value exists as an option even if not in faction list
+    const factions = [...state.factions];
+    if (current && !factions.includes(current)) factions.unshift(current);
+    for (const f of factions) {
+      const o = document.createElement('option');
+      o.value = f;
+      o.textContent = f;
+      if (f === current) o.selected = true;
+      selectEl.appendChild(o);
+    }
+  }
+
+  function renderLegend() {
+    const el = $('legend-display');
+    el.innerHTML = state.scale.map(r => {
+      const scoreStr = (r.score > 0 ? '+' : '') + r.score;
+      return `
+        <div class="legend-item">
+          <span class="legend-swatch" style="background:${swatchColor(r.className)}; border-color:${swatchBorder(r.className)}"></span>
+          <span class="legend-name">${esc(r.label)}</span>
+          <span class="legend-score">${esc(scoreStr)}</span>
+        </div>`;
+    }).join('');
+  }
+
+  function swatchColor(cls) {
+    const map = { booyah: 'var(--r-booyah-bg)', good:'var(--r-good-bg)', draw:'var(--r-draw-bg)', bad:'var(--r-bad-bg)', volatile:'var(--r-volatile-bg)' };
+    return map[cls] || '#eee';
+  }
+  function swatchBorder(cls) {
+    const map = { booyah: 'var(--r-booyah-border)', good:'var(--r-good-border)', draw:'var(--r-draw-border)', bad:'var(--r-bad-border)', volatile:'var(--r-volatile-border)' };
+    return map[cls] || '#ccc';
+  }
+
+  function renderPlayerMatrix() {
+    const slot = state.activePlayerSlot;
+    const filter = ($('matrix-filter').value || '').trim().toLowerCase();
+    const tbody = $('player-matrix-body');
+    const factions = state.factions.filter(f => !filter || f.toLowerCase().includes(filter));
+    const m = getMatrix(slot);
+
+    tbody.innerHTML = factions.map(faction => {
+      const entry = m[faction] || { rating: '', notes: '' };
+      const rating = entry.rating || '';
+      const score = rating ? scoreForRating(rating) : '';
+      const scoreStr = score === '' ? '—' : ((score > 0 ? '+' : '') + score);
+      const scoreClass = score === '' ? '' : (score > 0 ? 'pos' : (score < 0 ? 'neg' : ''));
+      const selClass = rating ? 'rating-' + ratingClass(rating) : '';
+
+      const options = ['<option value="">— Unrated —</option>'].concat(
+        state.scale.map(r => `<option value="${esc(r.id)}" ${r.id === rating ? 'selected' : ''}>${esc(r.label)}</option>`)
+      ).join('');
+
+      return `
+        <tr data-faction="${esc(faction)}">
+          <td class="col-army">
+            <div class="army-name">${esc(faction)}</div>
+          </td>
+          <td class="col-rating">
+            <select class="rating-select ${selClass}" data-action="rating" data-faction="${esc(faction)}">
+              ${options}
+            </select>
+          </td>
+          <td class="col-score"><span class="score-cell ${scoreClass}" data-score-for="${esc(faction)}">${esc(scoreStr)}</span></td>
+          <td class="col-notes">
+            <input class="note-input" data-action="note" data-faction="${esc(faction)}" type="text" placeholder="Add note..." value="${esc(entry.notes || '')}" />
+          </td>
+        </tr>`;
+    }).join('');
+
+    if (factions.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-state">No factions match "${esc(filter)}".</td></tr>`;
+    }
+  }
+  // -------------------- Player events --------------------
+  function bindPlayerEvents() {
+    $('player-slot-select').addEventListener('change', (e) => {
+      state.activePlayerSlot = Number(e.target.value) || 0;
+      touch();
+      renderPlayer();
+    });
+
+    $('player-name-input').addEventListener('input', (e) => {
+      const p = state.myTeam[state.activePlayerSlot];
+      p.name = e.target.value;
+      // update slot label without full re-render
+      const opt = $('player-slot-select').options[state.activePlayerSlot];
+      if (opt) opt.textContent = `Slot ${state.activePlayerSlot + 1}: ${p.name || ('Player ' + (state.activePlayerSlot+1))}`;
+      $('matrix-owner-label').textContent = `— ${p.name || ('Player ' + (state.activePlayerSlot+1))}`;
+      touch();
+    });
+
+    $('player-army-select').addEventListener('change', (e) => {
+      const p = state.myTeam[state.activePlayerSlot];
+      p.army = e.target.value;
+      touch();
+      // captain/sim use armies
+    });
+
+    $('matrix-filter').addEventListener('input', () => renderPlayerMatrix());
+
+    $('clear-matrix-btn').addEventListener('click', () => {
+      const slot = state.activePlayerSlot;
+      if (!confirm('Clear all ratings and notes for this player slot?')) return;
+      state.matrices[slot] = {};
+      touch();
+      renderPlayerMatrix();
+    });
+    const exportPlayerBtn = document.getElementById('export-player-btn');
+    if (exportPlayerBtn) exportPlayerBtn.addEventListener('click', exportCurrentPlayer);
+
+
+    $('player-matrix-body').addEventListener('change', (e) => {
+      const t = e.target;
+      const faction = t.getAttribute('data-faction');
+      if (!faction) return;
+      const slot = state.activePlayerSlot;
+      const entry = getMatrixEntry(slot, faction);
+      if (t.getAttribute('data-action') === 'rating') {
+        entry.rating = t.value;
+        // update row styling/score
+        const row = t.closest('tr');
+        t.className = 'rating-select ' + (entry.rating ? 'rating-' + ratingClass(entry.rating) : '');
+        const scoreCell = row.querySelector('[data-score-for]');
+        const score = entry.rating ? scoreForRating(entry.rating) : '';
+        scoreCell.textContent = score === '' ? '—' : ((score > 0 ? '+' : '') + score);
+        scoreCell.className = 'score-cell ' + (score === '' ? '' : (score > 0 ? 'pos' : (score < 0 ? 'neg' : '')));
+        touch();
+      }
+    });
+
+    $('player-matrix-body').addEventListener('input', (e) => {
+      const t = e.target;
+      const faction = t.getAttribute('data-faction');
+      if (!faction) return;
+      if (t.getAttribute('data-action') === 'note') {
+        const entry = getMatrixEntry(state.activePlayerSlot, faction);
+        entry.notes = t.value;
+        touch();
+      }
+    });
+  }
+  // -------------------- Captain view --------------------
+  function renderCaptain() {
+    renderCaptainCards();
+    renderCaptainMatrix();
+  }
+
+  function renderCaptainCards() {
+    const wrap = $('captain-team-cards');
+    const total = state.factions.length;
+    wrap.innerHTML = state.myTeam.map((p, i) => {
+      const rated = countRated(i);
+      const pct = total === 0 ? 0 : Math.round((rated / total) * 100);
+      return `
+        <div class="team-card">
+          <div class="team-card-header">
+            <div>
+              <p class="team-card-slot">Slot ${i + 1}</p>
+              <p class="team-card-name">${esc(p.name || ('Player ' + (i+1)))}</p>
+              <p class="team-card-army">${esc(p.army || 'No army selected')}</p>
+            </div>
+            <div class="team-card-count">${rated}/${total}</div>
+          </div>
+          <div class="coverage-bar"><div class="coverage-bar-fill" style="width:${pct}%"></div></div>
+          <p class="team-card-meta">${pct}% of factions rated</p>
+        </div>`;
+    }).join('');
+  }
+
+  function renderCaptainMatrix() {
+    const table = $('captain-matrix-table');
+    const mode = $('captain-opponent-team').value;
+    const oppArmies = mode === 'all'
+      ? [...state.factions]
+      : getOpponentArmies();
+
+    // Header
+    let thead = '<thead><tr><th class="row-head">Your player</th>';
+    for (const a of oppArmies) {
+      thead += `<th>${esc(a)}</th>`;
+    }
+    thead += '</tr></thead>';
+
+    // Body
+    let tbody = '<tbody>';
+    for (let i = 0; i < state.myTeam.length; i++) {
+      const p = state.myTeam[i];
+      tbody += `<tr>`;
+      tbody += `<td class="row-head">${esc(p.name || ('Player ' + (i+1)))}<span class="row-sub">${esc(p.army || 'No army')}</span></td>`;
+      const m = getMatrix(i);
+      for (const a of oppArmies) {
+        const entry = m[a];
+        const rating = entry ? entry.rating : '';
+        if (!rating) {
+          tbody += `<td><span class="cell-pill cell-unknown">—</span></td>`;
+        } else {
+          const cls = ratingClass(rating);
+          const label = shortLabel(rating);
+          tbody += `<td><span class="cell-pill cell-${esc(cls)}" title="${esc(ratingLabel(rating))}">${esc(label)}</span></td>`;
+        }
+      }
+      tbody += `</tr>`;
+    }
+    tbody += '</tbody>';
+
+    table.innerHTML = thead + tbody;
+  }
+
+  function shortLabel(ratingId) {
+    const r = getScaleById(ratingId);
+    if (!r) return '—';
+    // Shorten common labels
+    const map = { booyah: 'Booyah', good: 'Favorable', draw: 'Drawish', bad: 'Bad', volatile: 'Volatile' };
+    return map[r.id] || r.label;
+  }
+
+  function getOpponentArmies() {
+    // Unique armies in opponent roster, preserving order
+    const seen = new Set();
+    const out = [];
+    for (const p of state.oppTeam) {
+      const a = (p.army || '').trim();
+      if (!a) continue;
+      if (!seen.has(a)) { seen.add(a); out.push(a); }
+    }
+    // if empty, fall back to factions
+    return out.length > 0 ? out : state.factions.slice(0, state.format);
+  }
+  // -------------------- Simulator --------------------
+  // sim state (in-memory, not persisted except through matrices)
+  const sim = {
+    round: 1,
+    pairings: [], // { round, aIndex, bIndex, aName,aArmy,bName,bArmy, rating, score }
+    aAvailable: [],
+    bAvailable: [],
+    mode: 'practice',        // 'practice' = you play Team A, AI plays Team B; 'manual' = two captains
+    stage: 'defender',       // practice mode step: defender -> offers -> accept
+    ai: { defender: null, offers: [], accept: null }
+  };
+
+  function roundsForFormat(fmt) { return fmt === 8 ? 3 : 2; } // 5-man: 2 rounds + 1 auto; 8-man: 3 rounds + 2 auto
+
+  function resetSimulator() {
+    sim.round = 1;
+    sim.pairings = [];
+    sim.aAvailable = state.myTeam.map((_, i) => i);
+    sim.bAvailable = state.oppTeam.map((_, i) => i);
+    sim.stage = 'defender';
+    sim.ai = { defender: null, offers: [], accept: null };
+    clearSimSelections();
+    renderSimulator();
+  }
+  function resetSimulatorFull() {
+    resetSimulator();
+  }
+
+  function resetSimRound() {
+    sim.stage = 'defender';
+    sim.ai = { defender: null, offers: [], accept: null };
+    clearSimSelections();
+    $('sim-error').textContent = '';
+    renderSimulator();
+  }
+
+  // AI helpers: scores are always from your (Team A) matrix perspective.
+  // Positive = good for you. The AI plays adversarially to minimise your best outcome.
+  function aiScore(aIndex, bIndex) {
+    const bArmy = (state.oppTeam[bIndex] || {}).army || '';
+    const entry = getMatrix(aIndex)[bArmy];
+    return entry && entry.rating ? scoreForRating(entry.rating) : 0;
+  }
+
+  function pickAiDefender(aAvail, bAvail) {
+    // Choose the defender where your best available attacker has the lowest score.
+    let best = null, bestVal = Infinity;
+    for (const j of bAvail) {
+      let worstForAi = -Infinity;
+      for (const i of aAvail) worstForAi = Math.max(worstForAi, aiScore(i, j));
+      // small random tie-break keeps practice varied
+      const val = worstForAi + Math.random() * 0.001;
+      if (val < bestVal) { bestVal = val; best = j; }
+    }
+    return best === null ? bAvail[0] : best;
+  }
+
+  function pickAiOffers(aDef, bAvail) {
+    // Offer the two attackers that give your defender the lowest scores.
+    const ranked = bAvail.slice().sort((x, y) => (aiScore(aDef, x) - aiScore(aDef, y)) + (Math.random() - 0.5) * 0.001);
+    return ranked.slice(0, 2);
+  }
+
+  function pickAiAccept(aOffers, bDef) {
+    // Accept the attacker that is worst for you.
+    let best = null, bestVal = Infinity;
+    for (const i of aOffers) {
+      const val = aiScore(i, bDef) + Math.random() * 0.001;
+      if (val < bestVal) { bestVal = val; best = i; }
+    }
+    return best === null ? aOffers[0] : best;
+  }
+
+  function renderSimulator() {
+    // keep availability in sync with roster size
+    syncSimAvailability();
+
+    $('sim-round-num').textContent = String(sim.round);
+    $('sim-round-total').textContent = String(roundsForFormat(state.format));
+
+    renderSimRosters();
+    renderSimControls();
+    renderPairings();
+  }
+
+  function syncSimAvailability() {
+    const validA = new Set(state.myTeam.map((_, i) => i));
+    const validB = new Set(state.oppTeam.map((_, i) => i));
+    sim.aAvailable = sim.aAvailable.filter(i => validA.has(i));
+    sim.bAvailable = sim.bAvailable.filter(i => validB.has(i));
+    // add any missing (not paired, not available)
+    const pairedA = new Set(sim.pairings.map(p => p.aIndex));
+    const pairedB = new Set(sim.pairings.map(p => p.bIndex));
+    for (let i = 0; i < state.myTeam.length; i++) {
+      if (!pairedA.has(i) && !sim.aAvailable.includes(i)) sim.aAvailable.push(i);
+    }
+    for (let i = 0; i < state.oppTeam.length; i++) {
+      if (!pairedB.has(i) && !sim.bAvailable.includes(i)) sim.bAvailable.push(i);
+    }
+    // if everyone paired, reset
+    if (sim.aAvailable.length === 0 && sim.bAvailable.length === 0 && sim.pairings.length === 0) {
+      sim.aAvailable = state.myTeam.map((_, i) => i);
+      sim.bAvailable = state.oppTeam.map((_, i) => i);
+    }
+    // recompute round from completed defender rounds (2 pairings each)
+    const maxRounds = roundsForFormat(state.format);
+    const roundPairs = sim.pairings.filter(p => String(p.roundLabel).startsWith('Round')).length;
+    sim.round = Math.min(maxRounds, Math.floor(roundPairs / 2) + 1);
+    if (sim.aAvailable.length === 0 && sim.bAvailable.length === 0 && sim.pairings.length > 0) sim.round = maxRounds;
+  }
+
+  function renderSimRosters() {
+    const pairedA = new Set(sim.pairings.map(p => p.aIndex));
+    const pairedB = new Set(sim.pairings.map(p => p.bIndex));
+    const defA = $('sim-a-defender').value;
+    const defB = $('sim-b-defender').value;
+
+    $('sim-team-a').innerHTML = state.myTeam.map((p, i) => {
+      const paired = pairedA.has(i);
+      const isDef = String(i) === defA && !paired;
+      const status = paired ? 'Paired' : (isDef ? 'Defender' : 'Available');
+      return `<div class="sim-player ${paired ? 'is-paired' : ''} ${isDef ? 'is-defender' : ''}">
+        <div><span class="sim-player-name">${esc(p.name || ('Player A'+(i+1)))}</span><span class="sim-player-army">${esc(p.army || 'No army')}</span></div>
+        <span class="sim-player-status">${status}</span>
+      </div>`;
+    }).join('');
+
+    $('sim-team-b').innerHTML = state.oppTeam.map((p, i) => {
+      const paired = pairedB.has(i);
+      const isDef = String(i) === defB && !paired;
+      const status = paired ? 'Paired' : (isDef ? 'Defender' : 'Available');
+      return `<div class="sim-player ${paired ? 'is-paired' : ''} ${isDef ? 'is-defender' : ''}">
+        <div><span class="sim-player-name">${esc(p.name || ('Opponent '+(i+1)))}</span><span class="sim-player-army">${esc(p.army || 'No army')}</span></div>
+        <span class="sim-player-status">${status}</span>
+      </div>`;
+    }).join('');
+  }
+
+  function setFieldState(fieldId, hidden, locked) {
+    const el = $(fieldId);
+    if (!el) return;
+    el.style.display = hidden ? 'none' : '';
+    el.classList.toggle('ai-locked', !!locked);
+    el.querySelectorAll('select, input').forEach(s => { s.disabled = !!locked; });
+  }
+
+  function renderSimControls() {
+    const aAvail = sim.aAvailable.slice();
+    const bAvail = sim.bAvailable.slice();
+    const aDef = $('sim-a-defender').value;
+    const bDef = $('sim-b-defender').value;
+    const practice = sim.mode === 'practice';
+    const done = sim.aAvailable.length === 0 && sim.bAvailable.length === 0;
+    const lastPair = sim.aAvailable.length === 1 && sim.bAvailable.length === 1;
+
+    // Defenders
+    fillSelect($('sim-a-defender'), aAvail, state.myTeam, 'Select defender...', aDef);
+    fillSelect($('sim-b-defender'), bAvail, state.oppTeam, 'Select defender...', bDef);
+
+    // Attackers (available minus defender)
+    const aAttackers = aAvail.filter(i => String(i) !== $('sim-a-defender').value);
+    const bAttackers = bAvail.filter(i => String(i) !== $('sim-b-defender').value);
+
+    // A offers into B defender (A attackers)
+    fillSelect($('sim-a-offer-1'), aAttackers, state.myTeam, 'Offer 1...', $('sim-a-offer-1').value);
+    fillSelect($('sim-a-offer-2'), aAttackers, state.myTeam, 'Offer 2...', $('sim-a-offer-2').value);
+
+    // B offers into A defender (B attackers)
+    fillSelect($('sim-b-offer-1'), bAttackers, state.oppTeam, 'Offer 1...', $('sim-b-offer-1').value);
+    fillSelect($('sim-b-offer-2'), bAttackers, state.oppTeam, 'Offer 2...', $('sim-b-offer-2').value);
+
+    // Accept: must be one of the two offers
+    const aOfferVals = [$('sim-a-offer-1').value, $('sim-a-offer-2').value].filter(v => v !== '');
+    const bOfferVals = [$('sim-b-offer-1').value, $('sim-b-offer-2').value].filter(v => v !== '');
+    fillSelectFromValues($('sim-b-accept'), aOfferVals, state.myTeam, 'They accept...', $('sim-b-accept').value); // B accepts from A's offers
+    fillSelectFromValues($('sim-a-accept'), bOfferVals, state.oppTeam, 'You accept...', $('sim-a-accept').value); // A accepts from B's offers
+
+    // Field visibility / locking depends on mode and step.
+    let stageLabel = 'Manual';
+    let instruction = '';
+    let buttonLabel = 'Lock round & pair';
+
+    if (done) {
+      stageLabel = 'Complete';
+      instruction = 'All pairings are locked. Reset to practice again.';
+      buttonLabel = 'Round complete';
+      ['sim-a-defender-field','sim-b-defender-field','sim-a-offers-field','sim-b-offers-field','sim-a-accept-field','sim-b-accept-field'].forEach(id => setFieldState(id, false, true));
+    } else if (lastPair) {
+      stageLabel = 'Final pair';
+      instruction = 'Only one player remains on each side. Lock to auto-pair the final matchup.';
+      buttonLabel = 'Auto-pair final';
+      ['sim-a-defender-field','sim-b-defender-field','sim-a-offers-field','sim-b-offers-field','sim-a-accept-field','sim-b-accept-field'].forEach(id => setFieldState(id, true, true));
+    } else if (!practice) {
+      stageLabel = 'Manual';
+      instruction = 'Pick one defender from each team (revealed simultaneously in real play). Then choose two attacker offers per side and which attacker each side accepts.';
+      ['sim-a-defender-field','sim-b-defender-field','sim-a-offers-field','sim-b-offers-field','sim-a-accept-field','sim-b-accept-field'].forEach(id => setFieldState(id, false, false));
+    } else if (sim.stage === 'defender') {
+      stageLabel = 'Step 1 of 3';
+      instruction = 'You are Team A. Choose your defender. The AI chooses its defender at the same time and reveals it after you commit.';
+      buttonLabel = 'Reveal defenders';
+      setFieldState('sim-a-defender-field', false, false);
+      setFieldState('sim-b-defender-field', true, true);
+      setFieldState('sim-a-offers-field', true, true);
+      setFieldState('sim-b-offers-field', true, true);
+      setFieldState('sim-a-accept-field', true, true);
+      setFieldState('sim-b-accept-field', true, true);
+    } else if (sim.stage === 'offers') {
+      stageLabel = 'Step 2 of 3';
+      instruction = 'Defenders are revealed. Choose your two attackers to offer into the AI defender. The AI is choosing its two offers into your defender now.';
+      buttonLabel = 'Send offers';
+      setFieldState('sim-a-defender-field', false, true);
+      setFieldState('sim-b-defender-field', false, true);
+      setFieldState('sim-a-offers-field', false, false);
+      setFieldState('sim-b-offers-field', true, true);
+      setFieldState('sim-a-accept-field', true, true);
+      setFieldState('sim-b-accept-field', true, true);
+    } else { // accept
+      stageLabel = 'Step 3 of 3';
+      instruction = 'The AI reveals its two offers. Choose which one you accept into your defender. The AI is deciding which of your offers to accept.';
+      buttonLabel = 'Lock round & pair';
+      setFieldState('sim-a-defender-field', false, true);
+      setFieldState('sim-b-defender-field', false, true);
+      setFieldState('sim-a-offers-field', false, true);
+      setFieldState('sim-b-offers-field', false, true);
+      setFieldState('sim-a-accept-field', false, false);
+      setFieldState('sim-b-accept-field', true, true);
+    }
+
+    $('sim-stage-badge').textContent = stageLabel;
+    $('sim-instruction').textContent = instruction;
+    $('sim-lock-btn').textContent = buttonLabel;
+    $('sim-lock-btn').disabled = done;
+
+    // AI tags reflect whether a choice is still hidden or already revealed.
+    const tagD = $('ai-tag-defender');
+    const tagO = $('ai-tag-offers');
+    if (tagD) tagD.textContent = (!practice || sim.stage !== 'defender') ? 'AI set' : 'AI hidden';
+    if (tagO) tagO.textContent = (practice && sim.stage === 'accept') ? 'AI set' : (practice ? 'AI hidden' : '');
+  }
+
+  function fillSelect(sel, indices, team, placeholder, currentValue) {
+    const cur = currentValue || '';
+    sel.innerHTML = `<option value="">${esc(placeholder)}</option>`;
+    for (const i of indices) {
+      const p = team[i];
+      const label = `${p.name || ('Player '+(i+1))} — ${p.army || 'No army'}`;
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = label;
+      if (String(i) === cur) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    // if current no longer valid, clear
+    if (cur !== '' && !indices.map(String).includes(cur)) sel.value = '';
+  }
+  function fillSelectFromValues(sel, values, team, placeholder, currentValue) {
+    const cur = currentValue || '';
+    sel.innerHTML = `<option value="">${esc(placeholder)}</option>`;
+    for (const v of values) {
+      const i = Number(v);
+      const p = team[i];
+      if (!p) continue;
+      const label = `${p.name || ('Player '+(i+1))} — ${p.army || 'No army'}`;
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = label;
+      if (String(i) === cur) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    if (cur !== '' && !values.includes(cur)) sel.value = '';
+  }
+  function bindSimulatorEvents() {
+    // Re-render controls when defender changes (affects attacker lists)
+    ['sim-a-defender','sim-b-defender','sim-a-offer-1','sim-a-offer-2','sim-b-offer-1','sim-b-offer-2','sim-a-accept','sim-b-accept'].forEach(id => {
+      $(id).addEventListener('change', () => {
+        renderSimControls();
+        renderSimRosters(); // update defender highlighting
+      });
+    });
+
+    $('sim-lock-btn').addEventListener('click', handleSimAction);
+
+    $('sim-mode-toggle').addEventListener('click', (e) => {
+      const btn = e.target.closest('.sim-mode-btn');
+      if (!btn) return;
+      sim.mode = btn.dataset.mode === 'manual' ? 'manual' : 'practice';
+      document.querySelectorAll('.sim-mode-btn').forEach(b => b.classList.toggle('active', b === btn));
+      resetSimRound();
+    });
+
+    $('sim-reset-btn').addEventListener('click', resetSimRound);
+    $('sim-reset-all-btn').addEventListener('click', () => {
+      ['sim-a-defender','sim-b-defender','sim-a-offer-1','sim-a-offer-2','sim-b-offer-1','sim-b-offer-2','sim-a-accept','sim-b-accept'].forEach(id => { $(id).value = ''; });
+      $('sim-error').textContent = '';
+      resetSimulatorFull();
+    });
+
+    $('run-optimizer-btn').addEventListener('click', renderOptimizer);
+  }
+
+  function handleSimAction() {
+    $('sim-error').textContent = '';
+    syncSimAvailability();
+
+    // Final leftover pair does not need any decisions from either side.
+    if (sim.aAvailable.length === 1 && sim.bAvailable.length === 1) {
+      lockRound();
+      sim.stage = 'defender';
+      sim.ai = { defender: null, offers: [], accept: null };
+      renderSimulator();
+      return;
+    }
+
+    if (sim.mode !== 'practice') { lockRound(); return; }
+
+    if (sim.aAvailable.length < 2 || sim.bAvailable.length < 2) {
+      $('sim-error').textContent = 'Not enough available players to run a round.';
+      return;
+    }
+
+    if (sim.stage === 'defender') {
+      const aDef = valNum('sim-a-defender');
+      if (aDef === null || !sim.aAvailable.includes(aDef)) {
+        $('sim-error').textContent = 'Choose one of your available players as defender.';
+        return;
+      }
+      sim.ai.defender = pickAiDefender(sim.aAvailable.filter(i => i !== aDef), sim.bAvailable);
+      $('sim-b-defender').value = String(sim.ai.defender);
+      sim.stage = 'offers';
+      renderSimulator();
+      return;
+    }
+
+    if (sim.stage === 'offers') {
+      const aDef = valNum('sim-a-defender');
+      const a1 = valNum('sim-a-offer-1');
+      const a2 = valNum('sim-a-offer-2');
+      if (a1 === null || a2 === null || a1 === a2) {
+        $('sim-error').textContent = 'Choose two different available attackers to offer.';
+        return;
+      }
+      for (const v of [a1, a2]) {
+        if (!sim.aAvailable.includes(v) || v === aDef) {
+          $('sim-error').textContent = 'Offers must be available non-defender players.';
+          return;
+        }
+      }
+      sim.ai.offers = pickAiOffers(aDef, sim.bAvailable.filter(i => i !== sim.ai.defender));
+      if (sim.ai.offers.length < 2) {
+        $('sim-error').textContent = 'Not enough available players for the AI to make two offers.';
+        return;
+      }
+      $('sim-b-offer-1').value = String(sim.ai.offers[0]);
+      $('sim-b-offer-2').value = String(sim.ai.offers[1]);
+      sim.stage = 'accept';
+      renderSimulator();
+      return;
+    }
+
+    // accept stage
+    const aDef = valNum('sim-a-defender');
+    const bDef = valNum('sim-b-defender');
+    const a1 = valNum('sim-a-offer-1');
+    const a2 = valNum('sim-a-offer-2');
+    const b1 = valNum('sim-b-offer-1');
+    const b2 = valNum('sim-b-offer-2');
+    const aAccept = valNum('sim-a-accept');
+    if (aAccept === null || (aAccept !== b1 && aAccept !== b2)) {
+      $('sim-error').textContent = 'Choose which of the AI attackers you accept.';
+      return;
+    }
+    const bAccept = pickAiAccept([a1, a2], bDef);
+    sim.stage = 'defender';
+    sim.ai = { defender: null, offers: [], accept: null };
+    resolveRound({ aDef, bDef, aOffer1: a1, aOffer2: a2, bOffer1: b1, bOffer2: b2, aAccept, bAccept });
+  }
+
+  function lockRound() {
+    $('sim-error').textContent = '';
+    syncSimAvailability();
+
+    // Final auto-pair case
+    if (sim.aAvailable.length === 1 && sim.bAvailable.length === 1) {
+      const aIndex = sim.aAvailable[0];
+      const bIndex = sim.bAvailable[0];
+      addPairing(aIndex, bIndex, 'Auto');
+      sim.aAvailable = [];
+      sim.bAvailable = [];
+      sim.round = roundsForFormat(state.format);
+      clearSimSelections();
+      renderSimulator();
+      return;
+    }
+
+    if (sim.aAvailable.length < 2 || sim.bAvailable.length < 2) {
+      $('sim-error').textContent = 'Not enough available players to run a round.';
+      return;
+    }
+
+    const aDef = valNum('sim-a-defender');
+    const bDef = valNum('sim-b-defender');
+    const aOffer1 = valNum('sim-a-offer-1');
+    const aOffer2 = valNum('sim-a-offer-2');
+    const bOffer1 = valNum('sim-b-offer-1');
+    const bOffer2 = valNum('sim-b-offer-2');
+    const aAccept = valNum('sim-a-accept'); // A accepts from B offers (goes into A defender)
+    const bAccept = valNum('sim-b-accept'); // B accepts from A offers (goes into B defender)
+
+    // Validation
+    if ([aDef,bDef,aOffer1,aOffer2,bOffer1,bOffer2,aAccept,bAccept].some(v => v === null)) {
+      $('sim-error').textContent = 'Complete all defender, offer, and selection fields before locking the round.';
+      return;
+    }
+    if (!sim.aAvailable.includes(aDef) || !sim.bAvailable.includes(bDef)) {
+      $('sim-error').textContent = 'Selected defenders must be available.';
+      return;
+    }
+    if (aOffer1 === aOffer2) { $('sim-error').textContent = 'Your two attacker offers must be different players.'; return; }
+    if (bOffer1 === bOffer2) { $('sim-error').textContent = 'Opponent\'s two attacker offers must be different players.'; return; }
+    // offers must be available attackers (not defenders)
+    for (const v of [aOffer1,aOffer2]) {
+      if (!sim.aAvailable.includes(v) || v === aDef) { $('sim-error').textContent = 'Your offers must be available non-defender players.'; return; }
+    }
+    for (const v of [bOffer1,bOffer2]) {
+      if (!sim.bAvailable.includes(v) || v === bDef) { $('sim-error').textContent = 'Opponent offers must be available non-defender players.'; return; }
+    }
+    // accept must be one of the offers
+    if (!(bAccept === aOffer1 || bAccept === aOffer2)) { $('sim-error').textContent = 'Opponent\'s accepted attacker must be one of your two offers.'; return; }
+    if (!(aAccept === bOffer1 || aAccept === bOffer2)) { $('sim-error').textContent = 'Your accepted attacker must be one of the opponent\'s two offers.'; return; }
+
+    resolveRound({ aDef, bDef, aOffer1, aOffer2, bOffer1, bOffer2, aAccept, bAccept });
+  }
+
+  function resolveRound(v) {
+    const { aDef, bDef, aOffer1, aOffer2, bOffer1, bOffer2, aAccept, bAccept } = v;
+
+    // WTC rule: each defender receives one of the two offered attackers; the rejected offer returns to the pool.
+    // Pairing 1: B defender vs the A attacker B accepted.
+    addPairing(bAccept, bDef, `Round ${sim.round}`);
+    // Pairing 2: A defender vs the B attacker A accepted.
+    addPairing(aDef, aAccept, `Round ${sim.round}`);
+
+    // Only the defenders and accepted attackers are used up. Rejected offers remain available.
+    sim.aAvailable = sim.aAvailable.filter(i => i !== aDef && i !== bAccept);
+    sim.bAvailable = sim.bAvailable.filter(i => i !== bDef && i !== aAccept);
+
+    // Leftover leftovers are auto-paired.
+    if (sim.aAvailable.length === 1 && sim.bAvailable.length === 1) {
+      addPairing(sim.aAvailable[0], sim.bAvailable[0], 'Auto (refused)');
+      sim.aAvailable = [];
+      sim.bAvailable = [];
+    }
+
+    // 8-man: after 3 rounds, 2 remain on each side; pair them off.
+    if (sim.aAvailable.length === 2 && sim.bAvailable.length === 2) {
+      const a1 = sim.aAvailable[0], a2 = sim.aAvailable[1];
+      const b1 = sim.bAvailable[0], b2 = sim.bAvailable[1];
+      addPairing(a1, b1, 'Final');
+      addPairing(a2, b2, 'Final');
+      sim.aAvailable = [];
+      sim.bAvailable = [];
+    }
+
+    const maxRounds = roundsForFormat(state.format);
+    sim.round = Math.min(maxRounds, sim.pairings.filter(p => String(p.roundLabel).startsWith('Round')).length / 2 + 1);
+    if (sim.aAvailable.length === 0) sim.round = maxRounds;
+
+    clearSimSelections();
+    renderSimulator();
+  }
+
+  function valNum(id) {
+    const v = $(id).value;
+    if (v === '' || v === null || v === undefined) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function clearSimSelections() {
+    ['sim-a-defender','sim-b-defender','sim-a-offer-1','sim-a-offer-2','sim-b-offer-1','sim-b-offer-2','sim-a-accept','sim-b-accept'].forEach(id => { const el=$(id); if(el) el.value=''; });
+  }
+
+  function addPairing(aIndex, bIndex, roundLabel) {
+    const a = state.myTeam[aIndex] || {};
+    const b = state.oppTeam[bIndex] || {};
+    // score from A player's matrix vs B army
+    const bArmy = b.army || '';
+    const entry = getMatrix(aIndex)[bArmy];
+    const rating = entry ? entry.rating : '';
+    const score = rating ? scoreForRating(rating) : 0;
+    sim.pairings.push({
+      roundLabel,
+      aIndex, bIndex,
+      aName: a.name || `Player A${aIndex+1}`,
+      aArmy: a.army || 'No army',
+      bName: b.name || `Opponent ${bIndex+1}`,
+      bArmy: b.army || 'No army',
+      rating: rating || '',
+      score
+    });
+  }
+
+  function renderPairings() {
+    const wrap = $('pairings-list');
+    if (sim.pairings.length === 0) {
+      wrap.innerHTML = '<p class="empty-state">No pairings locked yet. Complete a round to see results.</p>';
+      $('sim-total-score').innerHTML = 'Projected: <strong>—</strong>';
+      return;
+    }
+    let total = 0;
+    wrap.innerHTML = sim.pairings.map(p => {
+      total += (p.rating ? p.score : 0);
+      const pill = p.rating
+        ? `<span class="cell-pill cell-${esc(ratingClass(p.rating))}">${esc(shortLabel(p.rating))}</span>`
+        : `<span class="cell-pill cell-unknown">Unrated</span>`;
+      const scoreStr = p.rating ? ((p.score > 0 ? '+' : '') + p.score) : '—';
+      return `
+        <div class="pairing-row">
+          <div class="pairing-round">${esc(p.roundLabel)}</div>
+          <div class="pairing-player">
+            <div class="pairing-player-name">${esc(p.aName)}</div>
+            <div class="pairing-player-army">${esc(p.aArmy)}</div>
+          </div>
+          <div class="pairing-vs">VS</div>
+          <div class="pairing-player">
+            <div class="pairing-player-name">${esc(p.bName)}</div>
+            <div class="pairing-player-army">${esc(p.bArmy)}</div>
+          </div>
+          <div class="pairing-rating">${pill}</div>
+          <div class="pairing-score">${esc(scoreStr)}</div>
+        </div>`;
+    }).join('');
+
+    const ratedCount = sim.pairings.filter(p => p.rating).length;
+    const totalStr = (total > 0 ? '+' : '') + total;
+    $('sim-total-score').innerHTML = `Projected: <strong>${esc(totalStr)}</strong> <span class="muted">(${ratedCount}/${sim.pairings.length} rated)</span>`;
+  }
+  // -------------------- Optimizer --------------------
+  function renderOptimizerEmpty() {
+    // keep previous result if any; no-op
+  }
+
+  function renderOptimizer() {
+    const wrap = $('optimizer-result');
+    const n = state.format;
+    const a = state.myTeam.slice(0, n);
+    const b = state.oppTeam.slice(0, n);
+
+    // Build score matrix: score[i][j] = score of A_i vs B_j's army
+    const scoreMatrix = [];
+    for (let i = 0; i < n; i++) {
+      const row = [];
+      const m = getMatrix(i);
+      for (let j = 0; j < n; j++) {
+        const bArmy = b[j].army || '';
+        const entry = m[bArmy];
+        row.push(entry && entry.rating ? scoreForRating(entry.rating) : 0);
+      }
+      scoreMatrix.push(row);
+    }
+
+    // Brute force permutations (n <= 8 => 40320 max, trivial)
+    const indices = b.map((_, j) => j);
+    let best = null;
+    let bestPerm = null;
+    let count = 0;
+
+    function permute(arr, l) {
+      if (l === arr.length - 1) {
+        count++;
+        let sum = 0;
+        for (let i = 0; i < arr.length; i++) sum += scoreMatrix[i][arr[i]];
+        if (best === null || sum > best) { best = sum; bestPerm = arr.slice(); }
+        return;
+      }
+      for (let i = l; i < arr.length; i++) {
+        [arr[l], arr[i]] = [arr[i], arr[l]];
+        permute(arr, l + 1);
+        [arr[l], arr[i]] = [arr[i], arr[l]];
+      }
+    }
+    permute(indices.slice(), 0);
+
+    if (bestPerm === null) {
+      wrap.innerHTML = '<p class="empty-state">No pairings to calculate.</p>';
+      return;
+    }
+
+    // Build result rows
+    let ratedCount = 0;
+    const rows = bestPerm.map((j, i) => {
+      const bArmy = b[j].army || '';
+      const entry = getMatrix(i)[bArmy];
+      const rating = entry && entry.rating ? entry.rating : '';
+      const score = rating ? scoreForRating(rating) : 0;
+      if (rating) ratedCount++;
+      return { a: a[i], b: b[j], bArmy, rating, score };
+    });
+
+    const avg = (best / n);
+    const avgStr = (avg > 0 ? '+' : '') + avg.toFixed(2);
+    const totalStr = (best > 0 ? '+' : '') + best;
+
+    const rowsHtml = rows.map(r => {
+      const pill = r.rating
+        ? `<span class="cell-pill cell-${esc(ratingClass(r.rating))}">${esc(shortLabel(r.rating))}</span>`
+        : `<span class="cell-pill cell-unknown">Unrated</span>`;
+      const scoreStr = r.rating ? ((r.score > 0 ? '+' : '') + r.score) : '0';
+      return `<tr>
+        <td><strong>${esc(r.a.name || '')}</strong><div class="army-meta">${esc(r.a.army || 'No army')}</div></td>
+        <td><strong>${esc(r.b.name || '')}</strong><div class="army-meta">${esc(r.b.army || 'No army')}</div></td>
+        <td>${pill}</td>
+        <td style="font-family: 'IBM Plex Mono', ui-monospace, monospace;">${esc(scoreStr)}</td>
+      </tr>`;
+    }).join('');
+
+    wrap.innerHTML = `
+      <div class="optimizer-summary">
+        <div class="optimizer-stat">
+          <span class="optimizer-stat-label">Best total score</span>
+          <span class="optimizer-stat-value">${esc(totalStr)}</span>
+        </div>
+        <div class="optimizer-stat">
+          <span class="optimizer-stat-label">Average per game</span>
+          <span class="optimizer-stat-value">${esc(avgStr)}</span>
+        </div>
+        <div class="optimizer-stat">
+          <span class="optimizer-stat-label">Rated matchups</span>
+          <span class="optimizer-stat-value">${ratedCount}/${n}</span>
+        </div>
+        <div class="optimizer-stat">
+          <span class="optimizer-stat-label">Assignments tested</span>
+          <span class="optimizer-stat-value">${count.toLocaleString()}</span>
+        </div>
+      </div>
+      <div class="matrix-table-wrap">
+        <table class="optimizer-table">
+          <thead><tr><th>Your player</th><th>Opponent</th><th>Rating</th><th>Score</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+      <p class="data-note" style="margin-top:14px;">Optimizer uses each player's matrix rating for the opponent's <em>army</em>. Unrated matchups count as 0. This is an aggregate heuristic, not a full WTC defender/attacker sequence prediction.</p>
+    `;
+  }
+  // -------------------- Setup view --------------------
+  function renderSetup() {
+    renderFormatToggle();
+    renderRosterEditors();
+    renderFactionList();
+  }
+
+  function renderFormatToggle() {
+    document.querySelectorAll('.format-option').forEach(btn => {
+      const fmt = Number(btn.dataset.format);
+      btn.classList.toggle('active', fmt === state.format);
+    });
+    $('pill-format').textContent = state.format + '-man';
+  }
+
+  function renderRosterEditors() {
+    renderRosterEditor('my-team-roster', state.myTeam, 'A', false);
+    renderRosterEditor('opponent-team-roster', state.oppTeam, 'B', true);
+  }
+
+  function renderRosterEditor(containerId, team, prefix, isOpp) {
+    const wrap = $(containerId);
+    wrap.innerHTML = team.map((p, i) => `
+      <div class="roster-row" data-team="${isOpp ? 'opp' : 'my'}" data-index="${i}">
+        <div class="roster-slot">${isOpp ? 'B' : 'A'}${i+1}</div>
+        <input class="input" type="text" data-field="name" value="${esc(p.name || '')}" placeholder="${isOpp ? 'Opponent ' + (i+1) : 'Player name'}" />
+        <select class="input" data-field="army">
+          ${buildFactionOptions(p.army)}
+        </select>
+      </div>
+    `).join('');
+  }
+
+  function buildFactionOptions(current) {
+    const factions = [...state.factions];
+    if (current && !factions.includes(current)) factions.unshift(current);
+    let html = `<option value="">Select army...</option>`;
+    for (const f of factions) {
+      html += `<option value="${esc(f)}" ${f === current ? 'selected' : ''}>${esc(f)}</option>`;
+    }
+    return html;
+  }
+
+  function renderFactionList() {
+    const wrap = $('faction-list');
+    wrap.innerHTML = state.factions.map(f => `
+      <span class="faction-chip">
+        <span>${esc(f)}</span>
+        <button type="button" data-remove-faction="${esc(f)}" aria-label="Remove ${esc(f)}" title="Remove">&times;</button>
+      </span>
+    `).join('');
+  }
+
+  function bindSetupEvents() {
+    // Format toggle
+    $('format-toggle').addEventListener('click', (e) => {
+      const btn = e.target.closest('.format-option');
+      if (!btn) return;
+      setFormat(Number(btn.dataset.format));
+    });
+
+    // Roster edits (delegated)
+    document.addEventListener('input', (e) => {
+      const row = e.target.closest('.roster-row');
+      if (!row) return;
+      const teamKey = row.dataset.team;
+      const idx = Number(row.dataset.index);
+      const field = e.target.getAttribute('data-field');
+      if (!field) return;
+      const team = teamKey === 'opp' ? state.oppTeam : state.myTeam;
+      if (!team[idx]) return;
+      team[idx][field] = e.target.value;
+      touch();
+      // if name/army changed for my team, keep player view in sync
+      if (teamKey === 'my' && idx === state.activePlayerSlot) {
+        renderPlayerIdentity();
+      }
+    });
+    document.addEventListener('change', (e) => {
+      const row = e.target.closest('.roster-row');
+      if (!row) return;
+      const teamKey = row.dataset.team;
+      const idx = Number(row.dataset.index);
+      const field = e.target.getAttribute('data-field');
+      if (!field) return;
+      const team = teamKey === 'opp' ? state.oppTeam : state.myTeam;
+      if (!team[idx]) return;
+      team[idx][field] = e.target.value;
+      touch();
+      if (teamKey === 'my' && idx === state.activePlayerSlot) {
+        renderPlayerIdentity();
+      }
+    });
+
+    // Add faction
+    $('add-faction-btn').addEventListener('click', addFactionFromInput);
+    $('new-faction-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); addFactionFromInput(); }
+    });
+
+    // Remove faction
+    $('faction-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-remove-faction]');
+      if (!btn) return;
+      const name = btn.getAttribute('data-remove-faction');
+      state.factions = state.factions.filter(f => f !== name);
+      touch();
+      renderFactionList();
+      // also refresh player matrix / selects if visible
+      renderPlayer();
+      renderCaptain();
+    });
+
+    $('restore-factions-btn').addEventListener('click', () => {
+      if (!confirm('Restore the default 11th Edition faction list? Custom factions will be removed (existing ratings remain).')) return;
+      state.factions = [...DEFAULT_FACTIONS];
+      touch();
+      renderSetup();
+      renderPlayer();
+      renderCaptain();
+    });
+
+    // Export / import / reset
+    $('export-btn').addEventListener('click', exportData);
+    $('import-input').addEventListener('change', importData);
+    $('reset-data-btn').addEventListener('click', () => {
+      if (!confirm('Reset all data to defaults? This will erase saved rosters and matrices in this browser.')) return;
+      state = defaultState();
+      touch();
+      renderAll();
+      showImportStatus('Reset to defaults.', false);
+    });
+  }
+
+  function addFactionFromInput() {
+    const input = $('new-faction-input');
+    const name = (input.value || '').trim();
+    if (!name) return;
+    if (state.factions.includes(name)) {
+      showImportStatus('That faction already exists.', true);
+      return;
+    }
+    state.factions.push(name);
+    state.factions.sort((a,b) => a.localeCompare(b));
+    input.value = '';
+    touch();
+    renderFactionList();
+    renderPlayer();
+    showImportStatus(`Added "${name}".`, false);
+  }
+
+  function showImportStatus(msg, isError) {
+    const el = $('import-status');
+    el.textContent = msg;
+    el.className = 'data-note ' + (isError ? 'error' : 'success');
+    setTimeout(() => { if (el.textContent === msg) { el.textContent = ''; el.className = 'data-note'; } }, 4000);
+  }
+
+  function exportData() {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0,10);
+    a.href = url;
+    a.download = 'wtc-pairing-matrix-' + stamp + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showImportStatus('Exported team JSON file.', false);
+  }
+
+  function exportDataCurrentPlayer() {
+    clampSlot();
+    const slot = state.activePlayerSlot;
+    const player = state.myTeam[slot] || {};
+    const payload = {
+      type: 'wtc-player-matrix',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      format: state.format,
+      player: {
+        name: player.name || ('Player ' + (slot + 1)),
+        army: player.army || ''
+      },
+      // matrix for this player: { faction: { rating, notes } }
+      matrix: JSON.parse(JSON.stringify(getMatrix(slot))),
+      // include scale/factions so captain can interpret if needed
+      scale: JSON.parse(JSON.stringify(state.scale)),
+      factions: [...state.factions]
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0,10);
+    const safeName = (player.name || ('player-' + (slot+1))).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'') || ('player-' + (slot+1));
+    a.href = url;
+    a.download = 'wtc-player-' + safeName + '-' + stamp + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showImportStatus('Exported player JSON. Send this file to your captain.', false);
+  }
+
+  function exportCurrentPlayer() {
+    exportDataCurrentPlayer();
+  }
+
+  function importData(e) {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        const handled = importPlayerPayload(parsed);
+        if (handled) {
+          touch();
+          renderAll();
+          showImportStatus(handled, false);
+        } else {
+          state = migrateState(parsed);
+          touch();
+          renderAll();
+          showImportStatus('Imported team JSON successfully.', false);
+        }
+      } catch (err) {
+        console.error(err);
+        showImportStatus(err && err.message ? err.message : 'Could not import that file. Make sure it is a valid export.', true);
+      } finally {
+        e.target.value = '';
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function importPlayerPayload(payload) {
+    // Returns a status string if handled as a player import, null if not a player payload, throws on invalid player payload.
+    if (!payload || typeof payload !== 'object') return null;
+    const isPlayer = payload.type === 'wtc-player-matrix' || (payload.player && payload.matrix && !payload.myTeam && !payload.oppTeam);
+    if (!isPlayer) return null;
+
+    const incoming = payload.player || {};
+    const name = String(incoming.name || '').trim();
+    const army = String(incoming.army || '').trim();
+    const matrix = (payload.matrix && typeof payload.matrix === 'object') ? payload.matrix : null;
+    if (!matrix) throw new Error('Player import is missing matrix data.');
+
+    // Optionally merge factions/scale additions (non-destructive).
+    if (Array.isArray(payload.factions)) {
+      for (const f of payload.factions) {
+        const ff = String(f || '').trim();
+        if (ff && !state.factions.includes(ff)) state.factions.push(ff);
+      }
+      state.factions.sort((a,b) => a.localeCompare(b));
+    }
+
+    // Find target slot: match by name+army, then name, then army, then prompt fallback to active/empty slot.
+    let slot = -1;
+    if (name) {
+      slot = state.myTeam.findIndex(p => p.name && p.name.toLowerCase() === name.toLowerCase() && (!army || p.army === army));
+      if (slot === -1) slot = state.myTeam.findIndex(p => p.name && p.name.toLowerCase() === name.toLowerCase());
+    }
+    if (slot === -1 && army) {
+      slot = state.myTeam.findIndex(p => p.army === army && (!name || !p.name || p.name.toLowerCase().startsWith('player')));
+    }
+    if (slot === -1) {
+      // prefer active slot; if it has data and names don't match, use first empty-ish slot
+      const empty = state.myTeam.findIndex((p, i) => {
+        const m = state.matrices[i];
+        const hasRatings = m && Object.values(m).some(v => v && v.rating);
+        return !hasRatings && (!p.name || /^Player\s/i.test(p.name));
+      });
+      slot = empty !== -1 ? empty : state.activePlayerSlot;
+    }
+    if (slot < 0 || slot >= state.myTeam.length) slot = 0;
+
+    // Apply player identity
+    if (name) state.myTeam[slot].name = name;
+    if (army) state.myTeam[slot].army = army;
+
+    // Merge matrix (overwrite ratings/notes provided)
+    const target = getMatrix(slot);
+    for (const [faction, entry] of Object.entries(matrix)) {
+      if (!faction) continue;
+      if (!state.factions.includes(faction)) state.factions.push(faction);
+      const clean = {
+        rating: entry && typeof entry.rating === 'string' ? entry.rating : '',
+        notes: entry && typeof entry.notes === 'string' ? entry.notes : ''
+      };
+      target[faction] = clean;
+    }
+    // Ensure factions sorted after possible additions
+    state.factions = Array.from(new Set(state.factions)).sort((a,b) => a.localeCompare(b));
+
+    state.activePlayerSlot = slot;
+    const who = state.myTeam[slot].name || ('Slot ' + (slot + 1));
+    return 'Imported player matrix for ' + who + ' (slot ' + (slot + 1) + ').';
+  }
+  // -------------------- Scale modal --------------------
+  function bindScaleModal() {
+    $('edit-scale-btn').addEventListener('click', openScaleModal);
+    $('scale-modal-close').addEventListener('click', closeScaleModal);
+    $('scale-modal').addEventListener('click', (e) => {
+      if (e.target === $('scale-modal')) closeScaleModal();
+    });
+    $('scale-reset-btn').addEventListener('click', () => {
+      state.scale = JSON.parse(JSON.stringify(DEFAULT_SCALE));
+      renderScaleEditor();
+    });
+    $('scale-save-btn').addEventListener('click', saveScale);
+  }
+
+  function openScaleModal() {
+    renderScaleEditor();
+    $('scale-modal').classList.add('open');
+    $('scale-modal').setAttribute('aria-hidden', 'false');
+  }
+  function closeScaleModal() {
+    $('scale-modal').classList.remove('open');
+    $('scale-modal').setAttribute('aria-hidden', 'true');
+  }
+
+  function renderScaleEditor() {
+    const wrap = $('scale-editor');
+    wrap.innerHTML = `
+      <div class="scale-row" style="font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-faint);padding:0 4px;">
+        <span></span><span>Label</span><span>Score</span><span>Color key</span>
+      </div>
+    ` + state.scale.map((r, idx) => `
+      <div class="scale-row" data-scale-idx="${idx}">
+        <div class="scale-swatch-wrap"><span class="legend-swatch" style="background:${swatchColor(r.className)};border-color:${swatchBorder(r.className)}"></span></div>
+        <input class="input" data-scale-field="label" value="${esc(r.label)}" />
+        <input class="input" data-scale-field="score" type="number" step="1" value="${esc(r.score)}" />
+        <select class="input" data-scale-field="className">
+          ${['booyah','good','draw','volatile','bad'].map(c => `<option value="${c}" ${r.className===c?'selected':''}>${c}</option>`).join('')}
+        </select>
+      </div>
+    `).join('');
+  }
+
+  function saveScale() {
+    const rows = $('scale-editor').querySelectorAll('.scale-row[data-scale-idx]');
+    const next = [];
+    rows.forEach(row => {
+      const idx = Number(row.getAttribute('data-scale-idx'));
+      const base = state.scale[idx];
+      if (!base) return;
+      const label = row.querySelector('[data-scale-field="label"]').value.trim() || base.label;
+      const score = Number(row.querySelector('[data-scale-field="score"]').value);
+      const className = row.querySelector('[data-scale-field="className"]').value || base.className;
+      next.push({ ...base, label, score: Number.isFinite(score) ? score : base.score, className });
+    });
+    if (next.length > 0) state.scale = next;
+    touch();
+    closeScaleModal();
+    renderLegend();
+    renderPlayerMatrix();
+    renderCaptain();
+    renderPairings();
+  }
+  // -------------------- Wiring / init --------------------
+  function bindNav() {
+    document.querySelectorAll('.nav-item[data-view]').forEach(btn => {
+      btn.addEventListener('click', () => showView(btn.dataset.view));
+    });
+    $('captain-opponent-team').addEventListener('change', () => renderCaptainMatrix());
+  }
+
+  function renderAll() {
+    clampSlot();
+    $('pill-format').textContent = state.format + '-man';
+    renderPlayer();
+    renderCaptain();
+    renderSimulator();
+    renderSetup();
+    // keep current view
+    const active = document.querySelector('.view.active');
+    if (active) showView(active.id);
+    else showView('player-view');
+  }
+
+  function init() {
+    bindNav();
+    bindPlayerEvents();
+    bindSimulatorEvents();
+    bindSetupEvents();
+    bindScaleModal();
+    // initial render
+    $('pill-format').textContent = state.format + '-man';
+    renderPlayer();
+    renderCaptain();
+    renderSetup();
+    resetSimulator();
+    showView('player-view');
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+
+})();
+
+
