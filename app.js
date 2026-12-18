@@ -402,10 +402,9 @@
     }
   }
 
-  async function writeSharedPlayer() {
-    if (!shared.enabled || shared.role !== 'player') return;
-    const slot = shared.playerKey ? slotFromPlayerKey(shared.playerKey) : state.activePlayerSlot;
-    const key = shared.playerKey || playerKeyForSlot(slot);
+  async function upsertSharedPlayerSlot(slot, silent) {
+    if (!shared.enabled) return;
+    const key = playerKeyForSlot(slot);
     const p = state.myTeam[slot] || {};
     const payload = {
       team_code: shared.teamCode,
@@ -415,14 +414,21 @@
       matrix: sanitizeMatrix(getMatrix(slot)),
       updated_at: new Date().toISOString()
     };
-    try {
-      await sbFetch('player_matrices', {
-        method: 'POST',
-        prefer: 'resolution=merge-duplicates,return=minimal',
-        body: JSON.stringify(payload)
-      });
+    await sbFetch('player_matrices', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: JSON.stringify(payload)
+    });
+    if (shared.role === 'player' && key === (shared.playerKey || playerKeyForSlot(state.activePlayerSlot))) {
       shared.lastPlayerHash = sharedHash([payload.player_name, payload.army, payload.matrix, payload.updated_at]);
-      setSharedStatus('Synced ' + new Date().toLocaleTimeString());
+    }
+    if (!silent) setSharedStatus('Synced ' + new Date().toLocaleTimeString());
+  }
+
+  async function writeSharedPlayer() {
+    if (!shared.enabled || shared.role !== 'player') return;
+    try {
+      await upsertSharedPlayerSlot(shared.playerKey ? slotFromPlayerKey(shared.playerKey) : state.activePlayerSlot, false);
     } catch (e) {
       setSharedStatus('Sync failed', true);
       console.warn('Shared player write failed', e);
@@ -459,6 +465,26 @@
       }
       console.warn('Shared team publish failed', e);
     }
+  }
+
+  async function uploadSharedMatrices(silent) {
+    if (!shared.enabled || shared.role !== 'captain') return;
+    let uploaded = 0;
+    for (let i = 0; i < state.myTeam.length; i++) {
+      const m = getMatrix(i);
+      const hasRatings = Object.values(m).some(v => v && (v.rating || (v.notes && v.notes.trim())));
+      if (!hasRatings) continue;
+      await upsertSharedPlayerSlot(i, true);
+      uploaded++;
+    }
+    if (!silent) {
+      setSharedStatus('Matrices uploaded');
+      setSharedMessage(uploaded > 0
+        ? 'Uploaded ' + uploaded + ' player matrix/matrices to the shared team.'
+        : 'No filled player matrices found to upload.', uploaded === 0);
+      renderSharedPanel();
+    }
+    return uploaded;
   }
 
   function startSharedPolling() {
@@ -519,6 +545,8 @@
     }
     $('shared-links').innerHTML = sharedLinksHtml();
     $('shared-publish-btn').disabled = !shared.enabled || shared.role !== 'captain';
+    const uploadBtn = $('shared-upload-matrices-btn');
+    if (uploadBtn) uploadBtn.disabled = !shared.enabled || shared.role !== 'captain';
     $('shared-connect-btn').textContent = shared.enabled ? 'Reconnect' : 'Connect / open team';
   }
 
@@ -562,6 +590,10 @@
     });
 
     $('shared-publish-btn').addEventListener('click', () => publishSharedTeam(false));
+    $('shared-upload-matrices-btn').addEventListener('click', () => uploadSharedMatrices(false).catch(e => {
+      setSharedStatus('Upload failed', true);
+      setSharedMessage(e.message, true);
+    }));
     $('shared-links').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-copy-link]');
       if (!btn) return;
@@ -1869,6 +1901,15 @@
 
     state.activePlayerSlot = slot;
     const who = state.myTeam[slot].name || ('Slot ' + (slot + 1));
+    // In shared captain mode, also push the imported slot to the database.
+    if (shared.enabled && shared.role === 'captain') {
+      upsertSharedPlayerSlot(slot, true).then(() => {
+        setSharedStatus('Imported + synced');
+      }).catch((e) => {
+        console.warn('Shared import push failed', e);
+        setSharedStatus('Imported locally (sync failed)', true);
+      });
+    }
     return 'Imported player matrix for ' + who + ' (slot ' + (slot + 1) + ').';
   }
   // -------------------- Scale modal --------------------
