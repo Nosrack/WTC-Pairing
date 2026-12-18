@@ -6,6 +6,7 @@
 
   // -------------------- Constants --------------------
   const STORAGE_KEY = 'wtc40k_pairing_matrix_v1';
+  const LAST_TEAM_KEY = 'wtc40k_last_team_v1';
 
   const DEFAULT_FACTIONS = [
     'Adepta Sororitas',
@@ -105,6 +106,7 @@
   const SUPABASE = (window.WTC_SHARED_CONFIG && typeof window.WTC_SHARED_CONFIG === 'object')
     ? window.WTC_SHARED_CONFIG
     : {};
+  const ADMIN_PASSWORD = 'admin';
 
   function supabaseKey() {
     return String(SUPABASE.supabasePublishableKey || SUPABASE.supabaseAnonKey || '');
@@ -292,14 +294,250 @@
     return location.href.split('?')[0].split('#')[0];
   }
 
+  function normalizeTeamCode(input) {
+    return String(input || '').trim().toLowerCase().replace(/[^a-z0-9-_]+/g, '-').replace(/(^-|-$)/g, '');
+  }
+
+  function getLastTeamCode() {
+    try { return normalizeTeamCode(localStorage.getItem(LAST_TEAM_KEY) || ''); }
+    catch (e) { return ''; }
+  }
+  function setLastTeamCode(code) {
+    try {
+      const clean = normalizeTeamCode(code);
+      if (clean) localStorage.setItem(LAST_TEAM_KEY, clean);
+    } catch (e) { /* ignore */ }
+  }
+
+  function landingSetStatus(msg, isError) {
+    const el = $('landing-status');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.className = 'data-note ' + (isError ? 'error' : (msg ? 'success' : ''));
+  }
+
+  function openLandingModal() {
+    const modal = $('landing-modal');
+    if (!modal) return;
+    const input = $('landing-team-code');
+    if (input && !input.value) input.value = getLastTeamCode();
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    landingSetStatus('', false);
+    $('landing-members').hidden = true;
+    $('landing-member-list').innerHTML = '';
+  }
+
+  function closeLandingModal() {
+    const modal = $('landing-modal');
+    if (!modal) return;
+    modal.classList.remove('open');
+    modal.setAttribute('aria-hidden', 'true');
+  }
+
+  async function fetchTeamRow(teamCode) {
+    const rows = await sbFetch('teams?select=*&team_code=eq.' + encodeURIComponent(teamCode) + '&limit=1');
+    return rows && rows[0] ? rows[0] : null;
+  }
+
+  function renderLandingMembers(teamRow) {
+    const wrap = $('landing-member-list');
+    const box = $('landing-members');
+    if (!wrap || !box) return;
+    const fmt = teamRow && teamRow.format === 8 ? 8 : (teamRow && teamRow.format === 5 ? 5 : state.format);
+    const team = normalizeTeam(teamRow && teamRow.my_team, fmt, 'A');
+    let html = '';
+    html += '<div class="landing-member">' +
+      '<div><div class="landing-member-name">Captain</div><div class="landing-member-meta">Manage rosters, see all matrices, run pairing simulator</div></div>' +
+      '<span></span>' +
+      '<button class="btn btn-primary btn-small" type="button" data-landing-role="captain">Open as captain</button>' +
+      '</div>';
+    for (let i = 0; i < fmt; i++) {
+      const p = team[i] || {};
+      const name = p.name || ('Player ' + (i + 1));
+      const army = p.army || 'No army selected';
+      html += '<div class="landing-member">' +
+        '<div><div class="landing-member-name">' + esc(name) + '</div><div class="landing-member-meta">Slot ' + (i + 1) + ' • ' + esc(army) + '</div></div>' +
+        '<span class="landing-member-meta">' + esc(playerKeyForSlot(i)) + '</span>' +
+        '<button class="btn btn-secondary btn-small" type="button" data-landing-role="player" data-landing-player="' + esc(playerKeyForSlot(i)) + '">I am this player</button>' +
+        '</div>';
+    }
+    wrap.innerHTML = html;
+    box.hidden = false;
+  }
+
+  async function connectSharedTeam(teamCode, role, playerKey) {
+    if (!supabaseConfigured()) {
+      throw new Error('Supabase is not configured. Add your URL and publishable key to config.js.');
+    }
+    teamCode = normalizeTeamCode(teamCode);
+    setLastTeamCode(teamCode);
+    shared.teamCode = teamCode;
+    shared.enabled = true;
+    shared.role = role;
+    shared.playerKey = role === 'player' ? (playerKey || 'p1') : '';
+    shared.ready = false;
+    shared.lastPlayersHash = '';
+    shared.lastPlayerHash = '';
+    shared.lastTeamHash = '';
+    if (shared.role === 'player') state.activePlayerSlot = slotFromPlayerKey(shared.playerKey);
+    try {
+      const url = new URL(location.href);
+      url.searchParams.set('team', teamCode);
+      if (role === 'captain') {
+        url.searchParams.set('role', 'captain');
+        url.searchParams.delete('player');
+      } else {
+        url.searchParams.set('player', shared.playerKey);
+        url.searchParams.delete('role');
+      }
+      history.replaceState(null, '', url.toString());
+    } catch (e) { /* ignore */ }
+
+    const codeInput = $('landing-team-code');
+    if (codeInput) codeInput.value = teamCode;
+
+    renderSharedPanel();
+    await loadSharedTeam(false);
+    if (shared.role === 'captain') {
+      await refreshSharedPlayers(false);
+    } else {
+      await loadSharedPlayer(false);
+    }
+    shared.ready = true;
+    setSharedStatus('Connected');
+    startSharedPolling();
+    renderAll();
+    renderSharedPanel();
+    closeLandingModal();
+    showView(shared.role === 'captain' ? 'captain-view' : 'player-view');
+  }
+
+  async function handleLandingOpenTeam() {
+    landingSetStatus('', false);
+    const code = normalizeTeamCode($('landing-team-code').value);
+    $('landing-team-code').value = code;
+    if (!code) { landingSetStatus('Enter a team name.', true); return; }
+    if (!supabaseConfigured()) { landingSetStatus('Supabase is not configured. Add your URL and publishable key to config.js.', true); return; }
+    landingSetStatus('Checking team...', false);
+    try {
+      const row = await fetchTeamRow(code);
+      if (!row) {
+        landingSetStatus('Team "' + code + '" was not found. Check the name, or create it with the admin password.', true);
+        $('landing-members').hidden = true;
+        return;
+      }
+      landingSetStatus('Team found. Select who you are.', false);
+      renderLandingMembers(row);
+    } catch (e) {
+      landingSetStatus(e.message || 'Could not check team.', true);
+    }
+  }
+
+  async function handleLandingCreateTeam() {
+    landingSetStatus('', false);
+    const code = normalizeTeamCode($('landing-team-code').value);
+    $('landing-team-code').value = code;
+    const password = String(($('landing-admin-password').value || ''));
+    if (!code) { landingSetStatus('Enter a team name.', true); return; }
+    if (password !== ADMIN_PASSWORD) { landingSetStatus('Admin password is required to create a team.', true); return; }
+    if (!supabaseConfigured()) { landingSetStatus('Supabase is not configured. Add your URL and publishable key to config.js.', true); return; }
+    landingSetStatus('Creating team...', false);
+    try {
+      const existing = await fetchTeamRow(code);
+      if (existing) {
+        landingSetStatus('That team already exists. Use "Open team" instead.', true);
+        renderLandingMembers(existing);
+        return;
+      }
+      shared.teamCode = code;
+      shared.enabled = true;
+      shared.role = 'captain';
+      shared.playerKey = '';
+      const payload = {
+        team_code: code,
+        format: state.format,
+        factions: [...state.factions],
+        scale: JSON.parse(JSON.stringify(state.scale)),
+        my_team: JSON.parse(JSON.stringify(state.myTeam)),
+        opp_team: JSON.parse(JSON.stringify(state.oppTeam)),
+        updated_at: new Date().toISOString()
+      };
+      await sbFetch('teams', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=minimal',
+        body: JSON.stringify(payload)
+      });
+      shared.lastTeamHash = sharedHash([payload.format, payload.factions, payload.scale, payload.my_team, payload.opp_team, payload.updated_at]);
+      const row = await fetchTeamRow(code);
+      landingSetStatus('Team created. Select who you are.', false);
+      renderLandingMembers(row || { team_code: code, format: state.format, my_team: state.myTeam });
+      renderSharedPanel();
+    } catch (e) {
+      // reset partial shared state on failure
+      if (!shared.ready) {
+        shared.enabled = false;
+        shared.teamCode = '';
+        shared.role = 'local';
+        shared.playerKey = '';
+      }
+      landingSetStatus(e.message || 'Could not create team.', true);
+    }
+  }
+
+  function bindLandingEvents() {
+    const openBtn = $('landing-open-btn');
+    if (!openBtn) return;
+    openBtn.addEventListener('click', () => { handleLandingOpenTeam(); });
+    $('landing-create-btn').addEventListener('click', () => {
+      const panel = $('landing-create-panel');
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) $('landing-admin-password').focus();
+    });
+    $('landing-create-confirm-btn').addEventListener('click', () => { handleLandingCreateTeam(); });
+    $('landing-local-btn').addEventListener('click', () => {
+      closeLandingModal();
+      showView('player-view');
+    });
+    $('landing-team-code').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); handleLandingOpenTeam(); }
+    });
+    $('landing-admin-password').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); handleLandingCreateTeam(); }
+    });
+    $('landing-member-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-landing-role]');
+      if (!btn) return;
+      const role = btn.getAttribute('data-landing-role');
+      const playerKey = btn.getAttribute('data-landing-player') || '';
+      const code = normalizeTeamCode($('landing-team-code').value);
+      if (!code) { landingSetStatus('Enter a team name first.', true); return; }
+      landingSetStatus('Opening...', false);
+      try {
+        await connectSharedTeam(code, role === 'captain' ? 'captain' : 'player', playerKey);
+      } catch (err) {
+        landingSetStatus(err.message || 'Could not open team.', true);
+      }
+    });
+  }
+
   function readSharedParams() {
     const params = new URLSearchParams(location.search);
-    shared.teamCode = (params.get('team') || SUPABASE.teamCode || '').trim();
+    shared.teamCode = normalizeTeamCode(params.get('team') || SUPABASE.teamCode || getLastTeamCode());
     if (!shared.teamCode) {
       shared.enabled = false;
       shared.role = 'local';
       return;
     }
+    // Only auto-connect when URL/config explicitly provided a team.
+    const explicitTeam = normalizeTeamCode(params.get('team') || SUPABASE.teamCode || '');
+    if (!explicitTeam) {
+      shared.teamCode = getLastTeamCode();
+      shared.enabled = false;
+      shared.role = 'local';
+      return;
+    }
+    setLastTeamCode(shared.teamCode);
     if (!supabaseConfigured()) {
       shared.enabled = false;
       shared.role = 'local';
@@ -2003,6 +2241,7 @@
     bindSetupEvents();
     bindScaleModal();
     bindSharedEvents();
+    bindLandingEvents();
     // initial render
     $('pill-format').textContent = state.format + '-man';
     renderPlayer();
@@ -2013,6 +2252,7 @@
 
     if (shared.enabled) {
       renderSharedPanel();
+      closeLandingModal();
       (async () => {
         await loadSharedTeam(false);
         if (shared.role === 'captain') {
@@ -2027,6 +2267,11 @@
         renderSharedPanel();
         showView(shared.role === 'captain' ? 'captain-view' : 'player-view');
       })();
+    } else {
+      // Show team login/create gate on first open unless local mode is explicitly requested.
+      const params = new URLSearchParams(location.search);
+      const localOnly = params.get('local') === '1';
+      if (!localOnly) openLandingModal();
     }
   }
 

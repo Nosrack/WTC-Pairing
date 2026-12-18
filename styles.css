@@ -968,6 +968,30 @@ select.input {
   .sim-layout { grid-template-columns: 1fr; }
   .panel-grid { grid-template-columns: 1fr; }
 }
+/* ===== Landing / team gate ===== */
+.landing-modal { width: min(760px, 100%); }
+.landing-form { display: flex; flex-direction: column; gap: 14px; }
+.landing-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.landing-create { padding: 14px; background: var(--paper-warm); border: 1px solid var(--line-light); border-radius: var(--radius); }
+.landing-members { border-top: 1px solid var(--line-light); padding-top: 14px; }
+.landing-member-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.landing-member {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) auto auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  background: var(--paper-warm);
+  border: 1px solid var(--line-light);
+  border-radius: var(--radius);
+}
+.landing-member-name { font-size: 13px; font-weight: 600; color: var(--ink); }
+.landing-member-meta { font-size: 11px; color: var(--ink-muted); }
+.landing-footer { justify-content: flex-start; }
+@media (max-width: 640px) {
+  .landing-member { grid-template-columns: 1fr; }
+}
+
 /* ===== Shared team panel ===== */
 .shared-status {
   display: inline-flex;

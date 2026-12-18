@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>WTC 40K Pairing Matrix</title>
-  <link rel="stylesheet" href="styles.css?v=20261218-9" />
+  <link rel="stylesheet" href="styles.css?v=20261218-10" />
 </head>
 <body>
   <div class="app-shell">
@@ -440,6 +440,50 @@
     </main>
   </div>
 
+  <div class="modal-overlay" id="landing-modal" aria-hidden="true">
+    <div class="modal landing-modal" role="dialog" aria-modal="true" aria-labelledby="landing-title">
+      <div class="modal-header">
+        <div>
+          <p class="page-kicker">WTC 40K Pairing Matrix</p>
+          <h3 class="modal-title" id="landing-title">Open your team</h3>
+          <p class="panel-sub">Enter a team name to load an existing team, or create a new one for your captain and players.</p>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="landing-form">
+          <label class="field">
+            <span class="field-label">Team name</span>
+            <input id="landing-team-code" class="input" type="text" placeholder="e.g. wtc-nightowls" autocomplete="off" />
+          </label>
+          <div class="landing-actions">
+            <button class="btn btn-primary" id="landing-open-btn" type="button">Open team</button>
+            <button class="btn btn-secondary" id="landing-create-btn" type="button">Create team</button>
+          </div>
+
+          <div class="landing-create" id="landing-create-panel" hidden>
+            <label class="field">
+              <span class="field-label">Admin password (required to create a team)</span>
+              <input id="landing-admin-password" class="input" type="password" placeholder="Enter admin password" autocomplete="off" />
+            </label>
+            <div class="landing-actions">
+              <button class="btn btn-primary" id="landing-create-confirm-btn" type="button">Create &amp; open team</button>
+            </div>
+          </div>
+
+          <p class="data-note" id="landing-status" aria-live="polite"></p>
+
+          <div class="landing-members" id="landing-members" hidden>
+            <p class="field-label">Select who you are</p>
+            <div class="landing-member-list" id="landing-member-list"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer landing-footer">
+        <button class="btn btn-ghost" id="landing-local-btn" type="button">Continue locally (no sync)</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-overlay" id="scale-modal" aria-hidden="true">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="scale-modal-title">
       <div class="modal-header">
@@ -460,8 +504,8 @@
     </div>
   </div>
 
-  <script src="config.js?v=20261218-9"></script>
-  <script src="app.js?v=20261218-9"></script>
+  <script src="config.js?v=20261218-10"></script>
+  <script src="app.js?v=20261218-10"></script>
 </body>
 </html>
 
