@@ -2,12 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#F2EDE5" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>WTC 40K Pairing Matrix</title>
-  <link rel="stylesheet" href="styles.css?v=20261218-10" />
+  <link rel="stylesheet" href="styles.css?v=20261218-12" />
 </head>
 <body>
   <div class="app-shell">
@@ -128,6 +129,13 @@
             </div>
           </div>
           <div class="panel-body">
+            <div class="matrix-progress" id="matrix-progress">
+              <div class="matrix-progress-row">
+                <span class="matrix-progress-count" id="matrix-progress-count" aria-live="polite">0 of 0 rated</span>
+                <label class="check-inline"><input type="checkbox" id="matrix-unrated-only" /> Unrated only</label>
+              </div>
+              <div class="coverage-bar"><div class="coverage-bar-fill" id="matrix-progress-fill" style="width:0%"></div></div>
+            </div>
             <div class="matrix-table-wrap">
               <table class="matrix-table" id="player-matrix-table">
                 <thead>
@@ -173,7 +181,7 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel" id="captain-matrix-panel">
           <div class="panel-header">
             <div>
               <h3 class="panel-title">Team matrix vs. opponent roster</h3>
@@ -181,8 +189,10 @@
             </div>
             <div class="panel-header-actions">
               <span class="meta-note">Source: your players' matrices</span>
+              <button class="btn btn-ghost btn-small" id="captain-fullscreen-btn" type="button" aria-pressed="false">Fullscreen</button>
             </div>
           </div>
+          <div class="matrix-hide-bar" id="captain-hide-bar" hidden></div>
           <div class="panel-body">
             <div class="matrix-table-wrap">
               <table class="matrix-table matrix-table-compact" id="captain-matrix-table">
@@ -505,7 +515,7 @@
   </div>
 
   <script src="config.js?v=20261218-10"></script>
-  <script src="app.js?v=20261218-10"></script>
+  <script src="app.js?v=20261218-12"></script>
 </body>
 </html>
 

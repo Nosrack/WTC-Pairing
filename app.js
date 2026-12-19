@@ -86,6 +86,9 @@
   let state = loadState();
   let saveTimer = null;
 
+  // Captain matrix fullscreen + hidden rows/columns (session only, never saved)
+  const captainFs = { on: false, rows: new Set(), cols: new Set() };
+
   // Live shared mode (Supabase). Off unless a team code and config are present.
   const shared = {
     enabled: false,
@@ -918,6 +921,7 @@
   };
 
   function showView(viewId) {
+    if (viewId !== 'captain-view' && captainFs.on) setCaptainFullscreen(false);
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === viewId));
     document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === viewId));
     const meta = VIEW_META[viewId] || VIEW_META['player-view'];
@@ -1005,8 +1009,12 @@
     const slot = state.activePlayerSlot;
     const filter = ($('matrix-filter').value || '').trim().toLowerCase();
     const tbody = $('player-matrix-body');
-    const factions = state.factions.filter(f => !filter || f.toLowerCase().includes(filter));
+    const unratedOnly = !!($('matrix-unrated-only') && $('matrix-unrated-only').checked);
     const m = getMatrix(slot);
+    const factions = state.factions.filter(f =>
+      (!filter || f.toLowerCase().includes(filter)) &&
+      (!unratedOnly || !(m[f] && m[f].rating))
+    );
 
     tbody.innerHTML = factions.map(faction => {
       const entry = m[faction] || { rating: '', notes: '' };
@@ -1038,8 +1046,23 @@
     }).join('');
 
     if (factions.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="4" class="empty-state">No factions match "${esc(filter)}".</td></tr>`;
+      const msg = unratedOnly
+        ? (filter ? `No unrated factions match "${filter}".` : 'Every army is rated for this player.')
+        : `No factions match "${filter}".`;
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-state">${esc(msg)}</td></tr>`;
     }
+    updateMatrixProgress();
+  }
+
+  function updateMatrixProgress() {
+    const countEl = $('matrix-progress-count');
+    const fillEl = $('matrix-progress-fill');
+    if (!countEl || !fillEl) return;
+    const total = state.factions.length;
+    const rated = countRated(state.activePlayerSlot);
+    const pct = total === 0 ? 0 : Math.round((rated / total) * 100);
+    countEl.textContent = rated + ' of ' + total + ' rated';
+    fillEl.style.width = pct + '%';
   }
   // -------------------- Player events --------------------
   function bindPlayerEvents() {
@@ -1067,6 +1090,7 @@
     });
 
     $('matrix-filter').addEventListener('input', () => renderPlayerMatrix());
+    $('matrix-unrated-only').addEventListener('change', () => renderPlayerMatrix());
 
     $('clear-matrix-btn').addEventListener('click', () => {
       const slot = state.activePlayerSlot;
@@ -1094,6 +1118,7 @@
         const score = entry.rating ? scoreForRating(entry.rating) : '';
         scoreCell.textContent = score === '' ? '—' : ((score > 0 ? '+' : '') + score);
         scoreCell.className = 'score-cell ' + (score === '' ? '' : (score > 0 ? 'pos' : (score < 0 ? 'neg' : '')));
+        updateMatrixProgress();
         touch();
       }
     });
@@ -1144,21 +1169,25 @@
       ? [...state.factions]
       : getOpponentArmies();
 
+    const visibleCols = oppArmies.filter(a => !captainFs.cols.has(a));
+    const visibleRows = state.myTeam.map((p, i) => i).filter(i => !captainFs.rows.has(i));
+    const tip = (text) => captainFs.on ? ` title="${text}"` : '';
+
     // Header
     let thead = '<thead><tr><th class="row-head">Your player</th>';
-    for (const a of oppArmies) {
-      thead += `<th>${esc(a)}</th>`;
+    for (const a of visibleCols) {
+      thead += `<th data-hide-col="${esc(a)}"${tip('Tap to hide this army')}>${esc(a)}</th>`;
     }
     thead += '</tr></thead>';
 
     // Body
     let tbody = '<tbody>';
-    for (let i = 0; i < state.myTeam.length; i++) {
+    for (const i of visibleRows) {
       const p = state.myTeam[i];
       tbody += `<tr>`;
-      tbody += `<td class="row-head">${esc(p.name || ('Player ' + (i+1)))}<span class="row-sub">${esc(p.army || 'No army')}</span></td>`;
+      tbody += `<td class="row-head" data-hide-row="${i}"${tip('Tap to hide this player')}>${esc(p.name || ('Player ' + (i+1)))}<span class="row-sub">${esc(p.army || 'No army')}</span></td>`;
       const m = getMatrix(i);
-      for (const a of oppArmies) {
+      for (const a of visibleCols) {
         const entry = m[a];
         const rating = entry ? entry.rating : '';
         if (!rating) {
@@ -1171,9 +1200,78 @@
       }
       tbody += `</tr>`;
     }
+    if (visibleRows.length === 0 || visibleCols.length === 0) {
+      tbody += `<tr><td class="empty-state" colspan="${visibleCols.length + 1}">Everything in this view is hidden. Use Show all above.</td></tr>`;
+    }
     tbody += '</tbody>';
 
     table.innerHTML = thead + tbody;
+    renderCaptainHideBar();
+  }
+
+  function renderCaptainHideBar() {
+    const bar = $('captain-hide-bar');
+    if (!bar) return;
+    if (!captainFs.on) { bar.hidden = true; bar.innerHTML = ''; return; }
+    const rows = [...captainFs.rows].sort((a, b) => a - b);
+    const cols = [...captainFs.cols];
+    let html = '<span class="hide-hint">Tap a player or army name to hide its row or column.</span>';
+    for (const i of rows) {
+      const p = state.myTeam[i] || {};
+      const name = p.name || ('Player ' + (i + 1));
+      html += `<button type="button" class="hide-chip" data-unhide-row="${i}" aria-label="Show ${esc(name)}">${esc(name)} <span aria-hidden="true">×</span></button>`;
+    }
+    for (const a of cols) {
+      html += `<button type="button" class="hide-chip" data-unhide-col="${esc(a)}" aria-label="Show ${esc(a)}">${esc(a)} <span aria-hidden="true">×</span></button>`;
+    }
+    if (rows.length || cols.length) {
+      html += '<button type="button" class="btn btn-ghost btn-small" data-unhide-all>Show all</button>';
+    }
+    bar.innerHTML = html;
+    bar.hidden = false;
+  }
+
+  function setCaptainFullscreen(on) {
+    captainFs.on = !!on;
+    if (!captainFs.on) { captainFs.rows.clear(); captainFs.cols.clear(); }
+    const panel = $('captain-matrix-panel');
+    const btn = $('captain-fullscreen-btn');
+    if (panel) panel.classList.toggle('is-fullscreen', captainFs.on);
+    document.body.classList.toggle('has-fullscreen-panel', captainFs.on);
+    if (btn) {
+      btn.textContent = captainFs.on ? 'Exit fullscreen' : 'Fullscreen';
+      btn.setAttribute('aria-pressed', captainFs.on ? 'true' : 'false');
+    }
+    renderCaptainMatrix();
+    if (panel) {
+      const wrap = panel.querySelector('.matrix-table-wrap');
+      if (wrap) { wrap.scrollTop = 0; wrap.scrollLeft = 0; }
+    }
+  }
+
+  function bindCaptainFullscreen() {
+    const btn = $('captain-fullscreen-btn');
+    const panel = $('captain-matrix-panel');
+    if (!btn || !panel) return;
+    btn.addEventListener('click', () => setCaptainFullscreen(!captainFs.on));
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && captainFs.on) setCaptainFullscreen(false);
+    });
+    panel.addEventListener('click', (e) => {
+      if (!captainFs.on) return;
+      if (e.target.closest('[data-unhide-all]')) {
+        captainFs.rows.clear(); captainFs.cols.clear();
+        renderCaptainMatrix(); return;
+      }
+      const ur = e.target.closest('[data-unhide-row]');
+      if (ur) { captainFs.rows.delete(Number(ur.getAttribute('data-unhide-row'))); renderCaptainMatrix(); return; }
+      const uc = e.target.closest('[data-unhide-col]');
+      if (uc) { captainFs.cols.delete(uc.getAttribute('data-unhide-col')); renderCaptainMatrix(); return; }
+      const hr = e.target.closest('[data-hide-row]');
+      if (hr) { captainFs.rows.add(Number(hr.getAttribute('data-hide-row'))); renderCaptainMatrix(); return; }
+      const hc = e.target.closest('[data-hide-col]');
+      if (hc) { captainFs.cols.add(hc.getAttribute('data-hide-col')); renderCaptainMatrix(); }
+    });
   }
 
   function shortLabel(ratingId) {
@@ -2236,6 +2334,7 @@
   function init() {
     readSharedParams();
     bindNav();
+    bindCaptainFullscreen();
     bindPlayerEvents();
     bindSimulatorEvents();
     bindSetupEvents();
