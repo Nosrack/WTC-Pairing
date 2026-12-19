@@ -104,7 +104,10 @@
     publishTimer: null,
     lastPlayersHash: '',
     lastPlayerHash: '',
-    lastTeamHash: ''
+    lastTeamHash: '',
+    dirty: {},          // slot -> edit counter; a slot stays here until its write succeeds
+    writing: false,
+    retryTimer: null
   };
   const SUPABASE = (window.WTC_SHARED_CONFIG && typeof window.WTC_SHARED_CONFIG === 'object')
     ? window.WTC_SHARED_CONFIG
@@ -186,7 +189,10 @@
     el.classList.add('saving');
     el.querySelector('.save-text').textContent = 'Saving...';
   }
-  function touch() { showSaving(); persist(); queueSharedWrite(); queueSharedPublish(); }
+  function touch(slot) {
+    if (typeof slot === 'number') markSlotDirty(slot);
+    showSaving(); persist(); queueSharedWrite(); queueSharedPublish();
+  }
 
   // -------------------- Helpers --------------------
   function $(id) { return document.getElementById(id); }
@@ -216,7 +222,8 @@
     return fetch(base + '/rest/v1/' + path, {
       method: opts.method || 'GET',
       headers: headers,
-      body: opts.body
+      body: opts.body,
+      keepalive: !!opts.keepalive
     }).then(res => {
       return res.text().then(text => {
         if (!res.ok) {
@@ -254,9 +261,34 @@
     return out;
   }
 
+  // Stable stringify (sorted keys) so a row echoed back by Postgres jsonb compares equal
+  // to what we sent, even though jsonb reorders keys.
+  function canon(v) {
+    if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+    if (v && typeof v === 'object') {
+      return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}';
+    }
+    return JSON.stringify(v === undefined ? null : v);
+  }
   function sharedHash(value) {
-    try { return JSON.stringify(value); }
+    try { return canon(value); }
     catch (e) { return String(value); }
+  }
+  // Postgres returns timestamps as "...+00:00", we send "...Z": compare as numbers.
+  function tsKey(t) { const n = Date.parse(t); return Number.isFinite(n) ? n : String(t || ''); }
+
+  function markSlotDirty(slot) {
+    const k = String(Number(slot));
+    shared.dirty[k] = (shared.dirty[k] || 0) + 1;
+  }
+  function hasPendingWrites() { return Object.keys(shared.dirty).length > 0; }
+  function isSlotPending(slot) { return Object.prototype.hasOwnProperty.call(shared.dirty, String(slot)); }
+  // True while a text box is focused, so a background refresh doesn't rebuild the page under the cursor.
+  function userIsEditing() {
+    const el = document.activeElement;
+    if (!el) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    return el.tagName === 'INPUT' && /^(text|search|number|)$/i.test(el.getAttribute('type') || '');
   }
 
   function setSharedStatus(msg, isError) {
@@ -471,7 +503,7 @@
         prefer: 'resolution=merge-duplicates,return=minimal',
         body: JSON.stringify(payload)
       });
-      shared.lastTeamHash = sharedHash([payload.format, payload.factions, payload.scale, payload.my_team, payload.opp_team, payload.updated_at]);
+      shared.lastTeamHash = sharedHash([payload.format, payload.factions, payload.scale, payload.my_team, payload.opp_team, tsKey(payload.updated_at)]);
       const row = await fetchTeamRow(code);
       landingSetStatus('Team created. Select who you are.', false);
       renderLandingMembers(row || { team_code: code, format: state.format, my_team: state.myTeam });
@@ -580,8 +612,9 @@
         if (shared.role === 'captain') await publishSharedTeam(true);
         return;
       }
-      const h = sharedHash([row.format, row.factions, row.scale, row.my_team, row.opp_team, row.updated_at]);
+      const h = sharedHash([row.format, row.factions, row.scale, row.my_team, row.opp_team, tsKey(row.updated_at)]);
       if (h === shared.lastTeamHash) return;
+      if (userIsEditing()) return;
       shared.lastTeamHash = h;
       applyTeamRow(row);
       if (!silent) setSharedStatus('Team loaded');
@@ -600,8 +633,10 @@
       const rows = await sbFetch(path);
       const row = rows && rows[0];
       if (!row) return;
-      const h = sharedHash([row.player_name, row.army, row.matrix, row.updated_at]);
+      const h = sharedHash([row.player_name, row.army, row.matrix, tsKey(row.updated_at)]);
       if (h === shared.lastPlayerHash) return;
+      // Never overwrite edits that haven't reached the database yet; try again next poll.
+      if (hasPendingWrites() || userIsEditing()) return;
       shared.lastPlayerHash = h;
       const slot = slotFromPlayerKey(shared.playerKey);
       shared.suppressWrites = true;
@@ -615,6 +650,8 @@
     } catch (e) {
       if (!silent) setSharedStatus('Load failed', true);
       console.warn('Shared player load failed', e);
+    } finally {
+      shared.suppressWrites = false;
     }
   }
 
@@ -624,11 +661,13 @@
       const rows = await sbFetch('player_matrices?select=*&team_code=eq.' + encodeURIComponent(shared.teamCode));
       const h = sharedHash(rows || []);
       if (h === shared.lastPlayersHash) return;
+      if (userIsEditing()) return;
       shared.lastPlayersHash = h;
       shared.suppressWrites = true;
       (rows || []).forEach(row => {
         const slot = slotFromPlayerKey(row.player_key);
         if (slot < 0 || slot >= state.format) return;
+        if (isSlotPending(slot)) return; // local edit not saved yet: keep it
         if (row.player_name) state.myTeam[slot].name = row.player_name;
         if (row.army) state.myTeam[slot].army = row.army;
         state.matrices[slot] = sanitizeMatrix(row.matrix);
@@ -640,10 +679,12 @@
     } catch (e) {
       if (!silent) setSharedStatus('Sync failed', true);
       console.warn('Shared players refresh failed', e);
+    } finally {
+      shared.suppressWrites = false;
     }
   }
 
-  async function upsertSharedPlayerSlot(slot, silent) {
+  async function upsertSharedPlayerSlot(slot, silent, keepalive) {
     if (!shared.enabled) return;
     const key = playerKeyForSlot(slot);
     const p = state.myTeam[slot] || {};
@@ -658,22 +699,56 @@
     await sbFetch('player_matrices', {
       method: 'POST',
       prefer: 'resolution=merge-duplicates,return=minimal',
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      keepalive: !!keepalive
     });
     if (shared.role === 'player' && key === (shared.playerKey || playerKeyForSlot(state.activePlayerSlot))) {
-      shared.lastPlayerHash = sharedHash([payload.player_name, payload.army, payload.matrix, payload.updated_at]);
+      shared.lastPlayerHash = sharedHash([payload.player_name, payload.army, payload.matrix, tsKey(payload.updated_at)]);
     }
     if (!silent) setSharedStatus('Synced ' + new Date().toLocaleTimeString());
   }
 
-  async function writeSharedPlayer() {
-    if (!shared.enabled || shared.role !== 'player') return;
+  // Sends every edited slot to the database. A slot stays "dirty" until its write succeeds,
+  // so failed writes are retried and background refreshes can't overwrite unsaved edits.
+  async function flushSharedWrites(opts) {
+    if (shared.writing) return;
+    clearTimeout(shared.writeTimer); shared.writeTimer = null;
+    clearTimeout(shared.retryTimer); shared.retryTimer = null;
+    if (!shared.enabled || !hasPendingWrites()) return;
+    shared.writing = true;
+    let failed = false;
     try {
-      await upsertSharedPlayerSlot(shared.playerKey ? slotFromPlayerKey(shared.playerKey) : state.activePlayerSlot, false);
-    } catch (e) {
-      setSharedStatus('Sync failed', true);
-      console.warn('Shared player write failed', e);
+      let rounds = 0;
+      while (hasPendingWrites() && !failed && rounds++ < 5) {
+        const snapshot = Object.assign({}, shared.dirty);
+        for (const key of Object.keys(snapshot)) {
+          const slot = Number(key);
+          if (!(slot >= 0 && slot < state.myTeam.length)) { delete shared.dirty[key]; continue; }
+          try {
+            await upsertSharedPlayerSlot(slot, true, opts && opts.keepalive);
+            if (shared.dirty[key] === snapshot[key]) delete shared.dirty[key];
+          } catch (e) {
+            failed = true;
+            console.warn('Shared write failed', e);
+            break;
+          }
+        }
+      }
+    } finally {
+      shared.writing = false;
     }
+    if (failed) {
+      setSharedStatus('Sync failed, retrying', true);
+      shared.retryTimer = setTimeout(flushSharedWrites, 5000);
+    } else if (hasPendingWrites()) {
+      shared.writeTimer = setTimeout(flushSharedWrites, 300);
+    } else {
+      setSharedStatus('Synced ' + new Date().toLocaleTimeString());
+    }
+  }
+
+  function flushPendingNow() {
+    if (shared.enabled && hasPendingWrites() && !shared.writing) flushSharedWrites({ keepalive: true });
   }
 
   async function publishSharedTeam(silent) {
@@ -693,7 +768,7 @@
         prefer: 'resolution=merge-duplicates,return=minimal',
         body: JSON.stringify(payload)
       });
-      shared.lastTeamHash = sharedHash([payload.format, payload.factions, payload.scale, payload.my_team, payload.opp_team, payload.updated_at]);
+      shared.lastTeamHash = sharedHash([payload.format, payload.factions, payload.scale, payload.my_team, payload.opp_team, tsKey(payload.updated_at)]);
       if (!silent) {
         setSharedStatus('Published');
         setSharedMessage('Rosters published. Send a player link from the list below.', false);
@@ -732,6 +807,7 @@
     if (!shared.enabled) return;
     clearInterval(shared.pollTimer);
     shared.pollTimer = setInterval(() => {
+      if (hasPendingWrites() && !shared.writing) flushSharedWrites();
       if (document.hidden) return;
       if (shared.role === 'captain') refreshSharedPlayers(true);
       else { loadSharedTeam(true); loadSharedPlayer(true); }
@@ -739,10 +815,13 @@
   }
 
   function queueSharedWrite() {
-    if (!shared.enabled || shared.role !== 'player' || shared.suppressWrites) return;
+    if (!shared.enabled || shared.suppressWrites) return;
+    if (shared.role === 'player') markSlotDirty(slotFromPlayerKey(shared.playerKey));
+    else if (shared.role !== 'captain') return;
+    if (!hasPendingWrites()) return;
     clearTimeout(shared.writeTimer);
     setSharedStatus('Saving...');
-    shared.writeTimer = setTimeout(writeSharedPlayer, 500);
+    shared.writeTimer = setTimeout(flushSharedWrites, 500);
   }
 
   function queueSharedPublish() {
@@ -1079,13 +1158,13 @@
       const opt = $('player-slot-select').options[state.activePlayerSlot];
       if (opt) opt.textContent = `Slot ${state.activePlayerSlot + 1}: ${p.name || ('Player ' + (state.activePlayerSlot+1))}`;
       $('matrix-owner-label').textContent = `— ${p.name || ('Player ' + (state.activePlayerSlot+1))}`;
-      touch();
+      touch(state.activePlayerSlot);
     });
 
     $('player-army-select').addEventListener('change', (e) => {
       const p = state.myTeam[state.activePlayerSlot];
       p.army = e.target.value;
-      touch();
+      touch(state.activePlayerSlot);
       // captain/sim use armies
     });
 
@@ -1096,7 +1175,7 @@
       const slot = state.activePlayerSlot;
       if (!confirm('Clear all ratings and notes for this player slot?')) return;
       state.matrices[slot] = {};
-      touch();
+      touch(slot);
       renderPlayerMatrix();
     });
     const exportPlayerBtn = document.getElementById('export-player-btn');
@@ -1119,7 +1198,7 @@
         scoreCell.textContent = score === '' ? '—' : ((score > 0 ? '+' : '') + score);
         scoreCell.className = 'score-cell ' + (score === '' ? '' : (score > 0 ? 'pos' : (score < 0 ? 'neg' : '')));
         updateMatrixProgress();
-        touch();
+        touch(slot);
       }
     });
 
@@ -1130,7 +1209,7 @@
       if (t.getAttribute('data-action') === 'note') {
         const entry = getMatrixEntry(state.activePlayerSlot, faction);
         entry.notes = t.value;
-        touch();
+        touch(state.activePlayerSlot);
       }
     });
   }
@@ -2334,6 +2413,8 @@
   function init() {
     readSharedParams();
     bindNav();
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushPendingNow(); });
+    window.addEventListener('pagehide', flushPendingNow);
     bindCaptainFullscreen();
     bindPlayerEvents();
     bindSimulatorEvents();
