@@ -1109,6 +1109,18 @@ body.has-fullscreen-panel { overflow: hidden; }
 }
 .hide-chip:hover { border-color: var(--brass); background: var(--brass-pale); }
 
+/* ===== Team view for players + player detail ===== */
+#captain-view.role-player #captain-overview-panel { display: none; }
+.team-card[data-slot] { cursor: pointer; transition: border-color .15s ease, box-shadow .15s ease; }
+.team-card[data-slot]:hover { border-color: var(--brass); box-shadow: 0 2px 10px rgba(28,28,26,0.08); }
+.team-card[data-slot]:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
+.team-card-hint { margin: 8px 0 0; font-size: 12px; font-weight: 600; color: var(--brass); }
+.detail-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.detail-filter { margin-bottom: 12px; max-width: 260px; }
+.detail-table td { vertical-align: middle; }
+.detail-note { display: block; font-size: 12px; color: var(--ink-muted); margin-top: 2px; }
+.detail-empty { padding: 16px 8px; color: var(--ink-muted); font-size: 14px; }
+
 /* ===== Mobile (phones) ===== */
 @media (max-width: 720px) {
   /* --- Header: compact brand bar --- */
@@ -1277,4 +1289,8 @@ html { -webkit-text-size-adjust: 100%; }
   .panel.is-fullscreen .panel-header { padding: 10px 14px; }
   .matrix-hide-bar { padding: 8px 14px; }
   .hide-chip { min-height: 36px; font-size: 13px; }
+}
+
+@media (max-width: 720px) {
+  .detail-filter { max-width: none; }
 }

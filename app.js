@@ -105,6 +105,7 @@
     lastPlayersHash: '',
     lastPlayerHash: '',
     lastTeamHash: '',
+    lastOthersHash: '',
     dirty: {},          // slot -> edit counter; a slot stays here until its write succeeds
     writing: false,
     retryTimer: null
@@ -414,6 +415,7 @@
     shared.ready = false;
     shared.lastPlayersHash = '';
     shared.lastPlayerHash = '';
+    shared.lastOthersHash = '';
     shared.lastTeamHash = '';
     if (shared.role === 'player') state.activePlayerSlot = slotFromPlayerKey(shared.playerKey);
     try {
@@ -625,28 +627,51 @@
     }
   }
 
+  // Players load their own row (read/write) and every teammate's row (read-only),
+  // so the Team matrix tab can show the whole team.
   async function loadSharedPlayer(silent) {
     if (!shared.enabled || shared.role !== 'player') return;
     try {
-      const path = 'player_matrices?select=*&team_code=eq.' + encodeURIComponent(shared.teamCode) +
-        '&player_key=eq.' + encodeURIComponent(shared.playerKey);
-      const rows = await sbFetch(path);
-      const row = rows && rows[0];
-      if (!row) return;
-      const h = sharedHash([row.player_name, row.army, row.matrix, tsKey(row.updated_at)]);
-      if (h === shared.lastPlayerHash) return;
-      // Never overwrite edits that haven't reached the database yet; try again next poll.
-      if (hasPendingWrites() || userIsEditing()) return;
-      shared.lastPlayerHash = h;
-      const slot = slotFromPlayerKey(shared.playerKey);
-      shared.suppressWrites = true;
-      if (row.player_name) state.myTeam[slot].name = row.player_name;
-      if (row.army) state.myTeam[slot].army = row.army;
-      state.matrices[slot] = sanitizeMatrix(row.matrix);
-      touch();
-      shared.suppressWrites = false;
-      renderAll();
-      if (!silent) setSharedStatus('Matrix loaded');
+      const rows = await sbFetch('player_matrices?select=*&team_code=eq.' + encodeURIComponent(shared.teamCode));
+      const ownKey = shared.playerKey;
+      const own = (rows || []).find(r => r.player_key === ownKey);
+      const others = (rows || []).filter(r => r.player_key !== ownKey);
+      const ownSlot = slotFromPlayerKey(ownKey);
+      let changed = false;
+
+      if (own) {
+        const h = sharedHash([own.player_name, own.army, own.matrix, tsKey(own.updated_at)]);
+        // Never overwrite edits that haven't reached the database yet; try again next poll.
+        if (h !== shared.lastPlayerHash && !hasPendingWrites() && !userIsEditing()) {
+          shared.lastPlayerHash = h;
+          shared.suppressWrites = true;
+          if (own.player_name) state.myTeam[ownSlot].name = own.player_name;
+          if (own.army) state.myTeam[ownSlot].army = own.army;
+          state.matrices[ownSlot] = sanitizeMatrix(own.matrix);
+          changed = true;
+        }
+      }
+
+      const oh = sharedHash(others);
+      if (oh !== shared.lastOthersHash && !userIsEditing()) {
+        shared.lastOthersHash = oh;
+        shared.suppressWrites = true;
+        others.forEach(row => {
+          const slot = slotFromPlayerKey(row.player_key);
+          if (slot < 0 || slot >= state.myTeam.length || slot === ownSlot) return;
+          if (row.player_name) state.myTeam[slot].name = row.player_name;
+          if (row.army) state.myTeam[slot].army = row.army;
+          state.matrices[slot] = sanitizeMatrix(row.matrix);
+        });
+        changed = true;
+      }
+
+      if (changed) {
+        touch();
+        shared.suppressWrites = false;
+        renderAll();
+        if (!silent) setSharedStatus('Matrix loaded');
+      }
     } catch (e) {
       if (!silent) setSharedStatus('Load failed', true);
       console.warn('Shared player load failed', e);
@@ -887,6 +912,7 @@
       shared.ready = false;
       shared.lastPlayersHash = '';
       shared.lastPlayerHash = '';
+    shared.lastOthersHash = '';
       shared.lastTeamHash = '';
       setSharedMessage('', false);
       try {
@@ -999,11 +1025,30 @@
     }
   };
 
+  const TEAM_MATRIX_META = {
+    kicker: 'Team view',
+    title: 'Team matrix',
+    subtitle: 'See every teammate\'s matrix against the opposing roster or the full faction list.'
+  };
+
+  // Players see the captain dashboard as a read-only "Team matrix" tab (no overview cards).
+  function isTeamViewer() { return !!(shared.enabled && shared.role === 'player'); }
+  function applyRoleUI() {
+    const viewer = isTeamViewer();
+    const cv = $('captain-view');
+    if (cv) cv.classList.toggle('role-player', viewer);
+    const lab = document.querySelector('.nav-item[data-view="captain-view"] .nav-label');
+    const desc = document.querySelector('.nav-item[data-view="captain-view"] .nav-desc');
+    if (lab) lab.textContent = viewer ? 'Team matrix' : 'Captain dashboard';
+    if (desc) desc.textContent = viewer ? 'Whole team vs opponents' : 'Team overview';
+  }
+
   function showView(viewId) {
     if (viewId !== 'captain-view' && captainFs.on) setCaptainFullscreen(false);
+    applyRoleUI();
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === viewId));
     document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === viewId));
-    const meta = VIEW_META[viewId] || VIEW_META['player-view'];
+    const meta = (viewId === 'captain-view' && isTeamViewer()) ? TEAM_MATRIX_META : (VIEW_META[viewId] || VIEW_META['player-view']);
     $('page-kicker').textContent = meta.kicker;
     $('page-title').textContent = meta.title;
     $('page-subtitle').textContent = meta.subtitle;
@@ -1217,6 +1262,7 @@
   function renderCaptain() {
     renderCaptainCards();
     renderCaptainMatrix();
+    if ($('player-detail-modal').classList.contains('open')) renderPlayerDetail();
   }
 
   function renderCaptainCards() {
@@ -1226,7 +1272,7 @@
       const rated = countRated(i);
       const pct = total === 0 ? 0 : Math.round((rated / total) * 100);
       return `
-        <div class="team-card">
+        <div class="team-card" data-slot="${i}" role="button" tabindex="0" aria-label="View ${esc(p.name || ('Player ' + (i+1)))} matrix">
           <div class="team-card-header">
             <div>
               <p class="team-card-slot">Slot ${i + 1}</p>
@@ -1237,6 +1283,7 @@
           </div>
           <div class="coverage-bar"><div class="coverage-bar-fill" style="width:${pct}%"></div></div>
           <p class="team-card-meta">${pct}% of factions rated</p>
+          <p class="team-card-hint">View matrix ›</p>
         </div>`;
     }).join('');
   }
@@ -1248,12 +1295,14 @@
       ? [...state.factions]
       : getOpponentArmies();
 
+    const titleEl = $('captain-matrix-title');
+    if (titleEl) titleEl.textContent = mode === 'all' ? 'Team matrix vs. all factions' : 'Team matrix vs. opponent roster';
     const visibleCols = oppArmies.filter(a => !captainFs.cols.has(a));
     const visibleRows = state.myTeam.map((p, i) => i).filter(i => !captainFs.rows.has(i));
     const tip = (text) => captainFs.on ? ` title="${text}"` : '';
 
     // Header
-    let thead = '<thead><tr><th class="row-head">Your player</th>';
+    let thead = '<thead><tr><th class="row-head">Player</th>';
     for (const a of visibleCols) {
       thead += `<th data-hide-col="${esc(a)}"${tip('Tap to hide this army')}>${esc(a)}</th>`;
     }
@@ -2327,6 +2376,108 @@
     }
     return 'Imported player matrix for ' + who + ' (slot ' + (slot + 1) + ').';
   }
+  // -------------------- Player detail (captain) --------------------
+  const playerDetail = { slot: -1 };
+
+  function bindPlayerDetail() {
+    const wrap = $('captain-team-cards');
+    wrap.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-slot]');
+      if (card) openPlayerDetail(Number(card.getAttribute('data-slot')));
+    });
+    wrap.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = e.target.closest('[data-slot]');
+      if (!card) return;
+      e.preventDefault();
+      openPlayerDetail(Number(card.getAttribute('data-slot')));
+    });
+    $('player-detail-close').addEventListener('click', closePlayerDetail);
+    $('player-detail-done').addEventListener('click', closePlayerDetail);
+    $('player-detail-modal').addEventListener('click', (e) => {
+      if (e.target === $('player-detail-modal')) closePlayerDetail();
+    });
+    $('player-detail-filter').addEventListener('change', renderPlayerDetail);
+    $('player-detail-edit').addEventListener('click', () => {
+      const slot = playerDetail.slot;
+      if (slot < 0) return;
+      state.activePlayerSlot = slot;
+      persist();
+      closePlayerDetail();
+      showView('player-view');
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && $('player-detail-modal').classList.contains('open')) closePlayerDetail();
+    });
+  }
+
+  function openPlayerDetail(slot) {
+    if (!(slot >= 0 && slot < state.myTeam.length)) return;
+    playerDetail.slot = slot;
+    $('player-detail-filter').value = 'rated';
+    renderPlayerDetail();
+    $('player-detail-modal').classList.add('open');
+    $('player-detail-modal').setAttribute('aria-hidden', 'false');
+  }
+
+  function closePlayerDetail() {
+    playerDetail.slot = -1;
+    $('player-detail-modal').classList.remove('open');
+    $('player-detail-modal').setAttribute('aria-hidden', 'true');
+  }
+
+  function renderPlayerDetail() {
+    const slot = playerDetail.slot;
+    const p = state.myTeam[slot];
+    if (!p) { closePlayerDetail(); return; }
+    const m = getMatrix(slot);
+    const total = state.factions.length;
+    const rated = countRated(slot);
+    $('player-detail-kicker').textContent = 'Slot ' + (slot + 1);
+    $('player-detail-title').textContent = p.name || ('Player ' + (slot + 1));
+    $('player-detail-sub').textContent = (p.army || 'No army selected') + ' · ' + rated + ' of ' + total + ' factions rated';
+    $('player-detail-edit').hidden = isTeamViewer();
+
+    // Summary chips: how many factions sit at each rating
+    const counts = {};
+    for (const f of state.factions) { const r = m[f] && m[f].rating; if (r) counts[r] = (counts[r] || 0) + 1; }
+    $('player-detail-summary').innerHTML = state.scale
+      .filter(s => counts[s.id])
+      .map(s => `<span class="cell-pill cell-${esc(s.className)}">${esc(shortLabel(s.id))} · ${counts[s.id]}</span>`)
+      .join('') || '<span class="detail-empty">No ratings yet.</span>';
+
+    const filter = $('player-detail-filter').value;
+    let list;
+    if (filter === 'opponent') list = getOpponentArmies();
+    else if (filter === 'all') list = [...state.factions];
+    else list = state.factions.filter(f => m[f] && m[f].rating);
+    list.sort((a, b) => {
+      const ra = m[a] && m[a].rating, rb = m[b] && m[b].rating;
+      if (!!ra !== !!rb) return ra ? -1 : 1;
+      const d = scoreForRating(rb) - scoreForRating(ra);
+      return d || a.localeCompare(b);
+    });
+
+    let html = '<thead><tr><th>Faction</th><th>Rating</th><th>Score</th></tr></thead><tbody>';
+    for (const f of list) {
+      const e = m[f] || {};
+      const hasRating = !!e.rating;
+      const score = scoreForRating(e.rating);
+      const scoreText = hasRating ? (score > 0 ? '+' + score : String(score)) : '';
+      const pill = hasRating
+        ? `<span class="cell-pill cell-${esc(ratingClass(e.rating))}">${esc(ratingLabel(e.rating))}</span>`
+        : '<span class="cell-pill cell-unknown">—</span>';
+      const note = e.notes ? `<span class="detail-note">${esc(e.notes)}</span>` : '';
+      html += `<tr><td><span class="army-name">${esc(f)}</span>${note}</td><td>${pill}</td><td class="score-cell ${score > 0 ? 'pos' : (score < 0 ? 'neg' : '')}">${scoreText}</td></tr>`;
+    }
+    if (list.length === 0) {
+      const msg = filter === 'opponent' ? 'No opponent armies are set yet.' : 'No rated factions yet.';
+      html += `<tr><td colspan="3" class="empty-state">${msg}</td></tr>`;
+    }
+    html += '</tbody>';
+    $('player-detail-table').innerHTML = html;
+  }
+
   // -------------------- Scale modal --------------------
   function bindScaleModal() {
     $('edit-scale-btn').addEventListener('click', openScaleModal);
@@ -2416,6 +2567,7 @@
     document.addEventListener('visibilitychange', () => { if (document.hidden) flushPendingNow(); });
     window.addEventListener('pagehide', flushPendingNow);
     bindCaptainFullscreen();
+    bindPlayerDetail();
     bindPlayerEvents();
     bindSimulatorEvents();
     bindSetupEvents();
