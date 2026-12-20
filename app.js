@@ -47,6 +47,42 @@
     { id: 'bad',      label: 'Bad',                          score: -2, className: 'bad' }
   ];
 
+  // Game tracker: points out of 20 predicted for our player, keyed by rating id
+  const DEFAULT_PREDICTED = { booyah: 18, good: 13, draw: 10, volatile: 0, bad: 4 };
+
+  function defaultTracker() {
+    return { rounds: [], activeRound: '', winDiff: { 5: 6, 8: 12 }, predicted: Object.assign({}, DEFAULT_PREDICTED), unrated: 10 };
+  }
+
+  function normalizeTracker(t) {
+    const d = defaultTracker();
+    if (!t || typeof t !== 'object') return d;
+    const num = (v, lo, hi, fallback) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fallback; };
+    const out = defaultTracker();
+    out.activeRound = String(t.activeRound || '');
+    out.winDiff[5] = num(t.winDiff && t.winDiff[5], 1, 100, d.winDiff[5]);
+    out.winDiff[8] = num(t.winDiff && t.winDiff[8], 1, 160, d.winDiff[8]);
+    out.unrated = num(t.unrated, 0, 20, d.unrated);
+    if (t.predicted && typeof t.predicted === 'object') {
+      Object.keys(t.predicted).forEach(k => { out.predicted[k] = num(t.predicted[k], 0, 20, d.predicted[k] !== undefined ? d.predicted[k] : 10); });
+    }
+    if (Array.isArray(t.rounds)) {
+      out.rounds = t.rounds.slice(0, 50).filter(r => r && typeof r === 'object').map((r, ri) => ({
+        id: String(r.id || ('r' + ri + Math.random().toString(36).slice(2, 6))),
+        name: String(r.name || ('Round ' + (ri + 1))).slice(0, 40),
+        opponent: String(r.opponent || '').slice(0, 60),
+        games: (Array.isArray(r.games) ? r.games : []).slice(0, 8).map((g, i) => ({
+          slot: (g && Number.isInteger(g.slot) && g.slot >= 0) ? g.slot : i,
+          oppArmy: String((g && g.oppArmy) || ''),
+          oppPlayer: String((g && g.oppPlayer) || '').slice(0, 60),
+          points: (g && g.points !== null && g.points !== undefined && g.points !== '' && Number.isFinite(Number(g.points)))
+            ? Math.min(20, Math.max(0, Math.round(Number(g.points)))) : null
+        }))
+      }));
+    }
+    return out;
+  }
+
   function defaultTeam(prefix, n) {
     const arr = [];
     for (let i = 0; i < n; i++) {
@@ -78,7 +114,8 @@
       // matrices[slotIndex][factionName] = { rating: id|null, notes: string }
       matrices: {},
       scale: JSON.parse(JSON.stringify(DEFAULT_SCALE)),
-      activePlayerSlot: 0
+      activePlayerSlot: 0,
+      tracker: defaultTracker()
     };
   }
 
@@ -142,6 +179,7 @@
     s.oppTeam = normalizeTeam(s.oppTeam, s.format, 'B', true);
     if (!s.matrices || typeof s.matrices !== 'object') s.matrices = {};
     s.scale = normalizeScale(s.scale);
+    s.tracker = normalizeTracker(s.tracker);
     if (typeof s.activePlayerSlot !== 'number' || s.activePlayerSlot < 0 || s.activePlayerSlot >= s.format) s.activePlayerSlot = 0;
     return s;
   }
@@ -1013,6 +1051,11 @@
       title: 'Team dashboard',
       subtitle: 'See every player\'s matrix against the opposing roster and spot gaps before pairings.'
     },
+    'tracker-view': {
+      kicker: 'Captain tool',
+      title: 'Game tracker',
+      subtitle: 'Track each round\'s games out of 20, starting from your matrix predictions, and see where the match is heading.'
+    },
     'simulator-view': {
       kicker: 'Captain tool',
       title: 'Pairing simulator',
@@ -1041,11 +1084,14 @@
     const desc = document.querySelector('.nav-item[data-view="captain-view"] .nav-desc');
     if (lab) lab.textContent = viewer ? 'Team matrix' : 'Captain dashboard';
     if (desc) desc.textContent = viewer ? 'Whole team vs opponents' : 'Team overview';
+    const tn = document.querySelector('.nav-item[data-view="tracker-view"]');
+    if (tn) tn.hidden = viewer;
   }
 
   function showView(viewId) {
     if (viewId !== 'captain-view' && captainFs.on) setCaptainFullscreen(false);
     applyRoleUI();
+    if (viewId === 'tracker-view' && isTeamViewer()) viewId = 'player-view';
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === viewId));
     document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === viewId));
     const meta = (viewId === 'captain-view' && isTeamViewer()) ? TEAM_MATRIX_META : (VIEW_META[viewId] || VIEW_META['player-view']);
@@ -1054,6 +1100,7 @@
     $('page-subtitle').textContent = meta.subtitle;
     // render on demand
     if (viewId === 'captain-view') renderCaptain();
+    if (viewId === 'tracker-view') renderTracker();
     if (viewId === 'simulator-view') { renderSimulator(); renderOptimizerEmpty(); }
     if (viewId === 'setup-view') renderSetup();
     if (viewId === 'player-view') renderPlayer();
@@ -2376,6 +2423,366 @@
     }
     return 'Imported player matrix for ' + who + ' (slot ' + (slot + 1) + ').';
   }
+  // -------------------- Game tracker (captain) --------------------
+  const GAME_POINTS = 20;
+  const RESULT_TEXT = { win: 'Win', draw: 'Draw', loss: 'Loss' };
+
+  function blankGame(i) { return { slot: i, oppArmy: '', oppPlayer: '', points: null }; }
+
+  function newTrackerRound(num) {
+    const games = [];
+    for (let i = 0; i < state.format; i++) games.push(blankGame(i));
+    return { id: uid() + Math.random().toString(36).slice(2, 5), name: 'Round ' + num, opponent: '', games };
+  }
+
+  function trackerSave() { showSaving(); persist(); }
+
+  function trackerWinDiff() {
+    const v = state.tracker.winDiff[state.format];
+    return Number.isFinite(v) && v >= 1 ? v : (state.format === 8 ? 12 : 6);
+  }
+
+  function predictedPointsFor(id) {
+    const v = state.tracker.predicted[id];
+    if (Number.isFinite(v)) return v;
+    return DEFAULT_PREDICTED[id] !== undefined ? DEFAULT_PREDICTED[id] : 10;
+  }
+
+  function ensureTrackerRound() {
+    const t = state.tracker;
+    if (t.rounds.length === 0) {
+      const r = newTrackerRound(1);
+      t.rounds.push(r);
+      t.activeRound = r.id;
+    }
+    let r = t.rounds.find(x => x.id === t.activeRound);
+    if (!r) { r = t.rounds[0]; t.activeRound = r.id; }
+    while (r.games.length < state.format) r.games.push(blankGame(r.games.length));
+    return r;
+  }
+
+  // Predicted points for our player (slot) vs an opponent army, from the matrix rating
+  function predictionFor(slot, army) {
+    const e = army ? (getMatrix(slot)[army] || null) : null;
+    const id = e && e.rating;
+    if (!id) return { id: '', rated: false, points: state.tracker.unrated };
+    return { id, rated: true, points: predictedPointsFor(id) };
+  }
+
+  function gameResult(g, i) {
+    const slot = (Number.isInteger(g.slot) && g.slot >= 0 && g.slot < state.myTeam.length) ? g.slot : i;
+    const pr = predictionFor(slot, g.oppArmy);
+    const final = Number.isFinite(g.points);
+    const us = final ? Math.min(GAME_POINTS, Math.max(0, g.points)) : pr.points;
+    return { slot, pr, final, us, them: GAME_POINTS - us };
+  }
+
+  function roundTotals(round) {
+    const n = state.format;
+    let us = 0, them = 0, finals = 0;
+    for (let i = 0; i < n; i++) {
+      const r = gameResult(round.games[i] || blankGame(i), i);
+      us += r.us; them += r.them; if (r.final) finals++;
+    }
+    const total = n * GAME_POINTS;
+    const wd = trackerWinDiff();
+    const diff = us - them;
+    const result = diff >= wd ? 'win' : (diff <= -wd ? 'loss' : 'draw');
+    const winLine = Math.ceil((total + wd) / 2);
+    return { us, them, diff, finals, n, total, wd, result, winLine, lossLine: total - winLine, allFinal: finals === n };
+  }
+
+  function trackerChartSvg(t) {
+    const W = 440, H = 296, L = 44, R = 78, T = 16, B = 62;
+    const pw = W - L - R, ph = H - T - B;
+    const y = v => T + ph * (1 - v / t.total);
+    const bw = 96;
+    const xUs = L + pw * 0.25 - bw / 2;
+    const xThem = L + pw * 0.75 - bw / 2;
+    let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Team points: your team ${t.us}, opponent ${t.them}. Win line ${t.winLine} of ${t.total}.">`;
+    [0, 0.25, 0.5, 0.75, 1].forEach(f => {
+      const v = Math.round(t.total * f);
+      s += `<line class="tc-grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>`;
+      s += `<text class="tc-axis" x="${L - 6}" y="${y(v) + 3}" text-anchor="end">${v}</text>`;
+    });
+    s += `<rect class="tc-band" x="${L}" y="${y(t.winLine)}" width="${pw}" height="${Math.max(0, y(t.lossLine) - y(t.winLine))}"/>`;
+    const barH = v => Math.max(0, y(0) - y(v));
+    s += `<rect class="tc-bar-${t.result}" x="${xUs}" y="${y(t.us)}" width="${bw}" height="${barH(t.us)}" rx="3"/>`;
+    s += `<rect class="tc-bar-opp" x="${xThem}" y="${y(t.them)}" width="${bw}" height="${barH(t.them)}" rx="3"/>`;
+    s += `<line class="tc-line-win" x1="${L}" x2="${W - R}" y1="${y(t.winLine)}" y2="${y(t.winLine)}"/>`;
+    s += `<line class="tc-line-loss" x1="${L}" x2="${W - R}" y1="${y(t.lossLine)}" y2="${y(t.lossLine)}"/>`;
+    const close = (y(t.lossLine) - y(t.winLine)) < 12;
+    s += `<text class="tc-line-label-win" x="${W - R + 6}" y="${y(t.winLine) + (close ? -1 : 3)}">Win ${t.winLine}+</text>`;
+    s += `<text class="tc-line-label-loss" x="${W - R + 6}" y="${y(t.lossLine) + (close ? 10 : 3)}">Loss ${t.lossLine}−</text>`;
+    s += `<text class="tc-label" x="${xUs + bw / 2}" y="${H - 34}" text-anchor="middle">Your team</text>`;
+    s += `<text class="tc-label" x="${xThem + bw / 2}" y="${H - 34}" text-anchor="middle">Opponent</text>`;
+    s += `<text class="tc-value" x="${xUs + bw / 2}" y="${H - 11}" text-anchor="middle">${t.us}</text>`;
+    s += `<text class="tc-value" x="${xThem + bw / 2}" y="${H - 11}" text-anchor="middle">${t.them}</text>`;
+    s += '</svg>';
+    return s;
+  }
+
+  function renderTrackerTabs(active) {
+    $('tracker-round-tabs').innerHTML = state.tracker.rounds.map(r => {
+      const t = roundTotals(r);
+      const chip = `<span class="round-chip r-${t.result}${t.allFinal ? '' : ' is-pred'}" title="${t.allFinal ? 'Final' : 'Predicted'}">${RESULT_TEXT[t.result][0]}</span>`;
+      return `<button type="button" class="round-tab${r.id === active.id ? ' active' : ''}" data-round-id="${esc(r.id)}">${esc(r.name || 'Round')}${chip}</button>`;
+    }).join('');
+  }
+
+  function renderTrackerGames(round) {
+    const slotOpts = state.myTeam.map((p, k) =>
+      `<option value="${k}">${esc(p.name || ('Player ' + (k + 1)))} (${esc(p.army || 'no army')})</option>`).join('');
+    const wrap = $('tracker-games');
+    let html = '';
+    for (let i = 0; i < state.format; i++) {
+      const g = round.games[i];
+      const r = gameResult(g, i);
+      const armies = state.factions.includes(g.oppArmy) || !g.oppArmy ? state.factions : [g.oppArmy, ...state.factions];
+      const armyOpts = '<option value="">Choose opponent army…</option>' +
+        armies.map(a => `<option value="${esc(a)}"${a === g.oppArmy ? ' selected' : ''}>${esc(a)}</option>`).join('');
+      let pred;
+      if (!g.oppArmy) pred = `<span>Pick an opponent army to see the matrix prediction</span>`;
+      else if (r.pr.rated) pred = `<span class="cell-pill cell-${esc(ratingClass(r.pr.id))}">${esc(ratingLabel(r.pr.id))}</span><span>predicts ${r.pr.points} points</span>`;
+      else pred = `<span class="cell-pill cell-unknown">No rating</span><span>defaults to ${r.pr.points} points</span>`;
+      html += `
+        <div class="tracker-game" data-idx="${i}">
+          <div class="tg-head">
+            <span class="tg-num">Game ${i + 1}</span>
+            <span class="tg-status${r.final ? ' is-final' : ''}">${r.final ? 'Final' : 'Predicted'}</span>
+          </div>
+          <div class="tg-fields">
+            <label class="field"><span class="field-label">Your player</span>
+              <select class="input" data-f="slot">${slotOpts.replace(`value="${r.slot}"`, `value="${r.slot}" selected`)}</select></label>
+            <label class="field"><span class="field-label">Opponent army</span>
+              <select class="input" data-f="oppArmy">${armyOpts}</select></label>
+            <label class="field"><span class="field-label">Opponent player</span>
+              <input class="input" type="text" data-f="oppPlayer" maxlength="60" placeholder="Optional" value="${esc(g.oppPlayer || '')}" /></label>
+          </div>
+          <div class="tg-score-row">
+            <div class="tg-pred">${pred}</div>
+            <label class="field"><span class="field-label">Your points (0–20)</span>
+              <input class="input" type="number" inputmode="numeric" min="0" max="20" step="1" data-f="points"
+                placeholder="${r.pr.points}" value="${Number.isFinite(g.points) ? g.points : ''}" /></label>
+            <div class="tg-split-wrap"><div class="tg-split"><strong>${r.us}</strong> – ${r.them}</div>
+              <div class="tg-bar"><div class="tg-bar-fill" style="width:${(r.us / GAME_POINTS) * 100}%"></div></div></div>
+            <button type="button" class="btn btn-ghost btn-small" data-act="reset-game">Use prediction</button>
+          </div>
+        </div>`;
+    }
+    wrap.innerHTML = html;
+  }
+
+  function renderTrackerSummary(active) {
+    const rounds = state.tracker.rounds;
+    let html = '<thead><tr><th>Round</th><th>Opponent</th><th>Score</th><th>Diff</th><th>Result</th></tr></thead><tbody>';
+    let w = 0, d = 0, l = 0, pf = 0, pa = 0, done = 0;
+    for (const r of rounds) {
+      const t = roundTotals(r);
+      if (t.allFinal) { done++; pf += t.us; pa += t.them; if (t.result === 'win') w++; else if (t.result === 'loss') l++; else d++; }
+      html += `<tr data-round-id="${esc(r.id)}"${r.id === active.id ? ' class="is-active"' : ''}>
+        <td><span class="army-name">${esc(r.name || 'Round')}</span></td>
+        <td>${esc(r.opponent || '—')}</td>
+        <td>${t.us} – ${t.them}</td>
+        <td class="score-cell ${t.diff > 0 ? 'pos' : (t.diff < 0 ? 'neg' : '')}">${t.diff > 0 ? '+' : ''}${t.diff}</td>
+        <td><span class="round-chip r-${t.result}${t.allFinal ? '' : ' is-pred'}">${RESULT_TEXT[t.result]}${t.allFinal ? '' : ' (pred.)'}</span></td>
+      </tr>`;
+    }
+    html += '</tbody>';
+    $('tracker-summary-table').innerHTML = html;
+    $('tracker-record').textContent = done === 0
+      ? 'No finished rounds yet. A round counts once all of its games have a final score.'
+      : `Finished rounds: ${w}W ${d}D ${l}L · points for ${pf} · points against ${pa}`;
+  }
+
+  function renderTrackerSettings() {
+    const t = state.tracker;
+    const n = state.format, total = n * GAME_POINTS, wd = trackerWinDiff();
+    const winLine = Math.ceil((total + wd) / 2);
+    let html = `<p class="settings-note">A round is won when a team finishes at least ${wd} points ahead, which means ${winLine}+ of ${total} points (${total - winLine} or fewer is a loss). Anything closer is a draw.</p>
+      <div class="settings-grid">
+        <label class="field"><span class="field-label">Win differential (${n}-man)</span>
+          <input class="input" type="number" min="1" max="${total}" step="1" data-setting="winDiff" value="${wd}" /></label>
+      </div>
+      <p class="settings-heading">Predicted points per matrix rating</p>
+      <div class="settings-grid">`;
+    for (const s of state.scale) {
+      html += `<label class="field"><span class="field-label">${esc(s.label)}</span>
+        <input class="input" type="number" min="0" max="20" step="1" data-setting="pred" data-id="${esc(s.id)}" value="${predictedPointsFor(s.id)}" /></label>`;
+    }
+    html += `<label class="field"><span class="field-label">No rating yet</span>
+        <input class="input" type="number" min="0" max="20" step="1" data-setting="unrated" value="${t.unrated}" /></label>
+      </div>
+      <button type="button" class="btn btn-ghost btn-small" data-setting="reset">Reset scoring defaults</button>`;
+    $('tracker-settings-body').innerHTML = html;
+  }
+
+  // Cheap refresh used while typing scores: keeps input focus
+  function renderTrackerDerived(round) {
+    round = round || ensureTrackerRound();
+    const t = roundTotals(round);
+    $('tracker-chart').innerHTML = trackerChartSvg(t);
+    const sign = t.diff > 0 ? '+' : '';
+    const label = t.allFinal ? ('Final result: ' + RESULT_TEXT[t.result]) : ('Predicting ' + t.result);
+    const v = $('tracker-verdict');
+    v.className = 'tracker-verdict verdict-' + t.result;
+    v.innerHTML = `<span class="verdict-label">${label}</span>
+      <span class="verdict-sub">${t.us} – ${t.them} · differential ${sign}${t.diff} · win or loss needs ±${t.wd} (${t.winLine}+ of ${t.total}) · ${t.finals} of ${t.n} games final</span>`;
+    for (let i = 0; i < state.format; i++) {
+      const row = document.querySelector(`.tracker-game[data-idx="${i}"]`);
+      if (!row) continue;
+      const r = gameResult(round.games[i], i);
+      const st = row.querySelector('.tg-status');
+      st.textContent = r.final ? 'Final' : 'Predicted';
+      st.classList.toggle('is-final', r.final);
+      row.querySelector('.tg-split').innerHTML = `<strong>${r.us}</strong> – ${r.them}`;
+      row.querySelector('.tg-bar-fill').style.width = ((r.us / GAME_POINTS) * 100) + '%';
+    }
+    renderTrackerTabs(round);
+    renderTrackerSummary(round);
+  }
+
+  function renderTracker() {
+    const round = ensureTrackerRound();
+    const nameEl = $('tracker-round-name'), oppEl = $('tracker-round-opp');
+    if (document.activeElement !== nameEl) nameEl.value = round.name;
+    if (document.activeElement !== oppEl) oppEl.value = round.opponent;
+    renderTrackerGames(round);
+    renderTrackerSettings();
+    renderTrackerDerived(round);
+  }
+
+  function twoStep(btn, armedLabel, action) {
+    if (btn._armed) { clearTimeout(btn._t); btn._armed = false; btn.textContent = btn._label; action(); return; }
+    btn._label = btn.textContent;
+    btn._armed = true;
+    btn.textContent = armedLabel;
+    btn._t = setTimeout(() => { btn._armed = false; btn.textContent = btn._label; }, 4000);
+  }
+
+  function bindTracker() {
+    const t = () => state.tracker;
+    const activeRound = () => ensureTrackerRound();
+
+    $('tracker-add-round').addEventListener('click', () => {
+      const r = newTrackerRound(t().rounds.length + 1);
+      t().rounds.push(r);
+      t().activeRound = r.id;
+      trackerSave();
+      renderTracker();
+    });
+
+    const pickRound = (e) => {
+      const el = e.target.closest('[data-round-id]');
+      if (!el) return;
+      t().activeRound = el.getAttribute('data-round-id');
+      trackerSave();
+      renderTracker();
+    };
+    $('tracker-round-tabs').addEventListener('click', pickRound);
+    $('tracker-summary-table').addEventListener('click', pickRound);
+
+    $('tracker-round-name').addEventListener('input', (e) => {
+      const r = activeRound(); r.name = e.target.value.slice(0, 40); trackerSave();
+      renderTrackerTabs(r); renderTrackerSummary(r);
+    });
+    $('tracker-round-opp').addEventListener('input', (e) => {
+      const r = activeRound(); r.opponent = e.target.value.slice(0, 60); trackerSave();
+      renderTrackerSummary(r);
+    });
+
+    $('tracker-fill-opp').addEventListener('click', () => {
+      const r = activeRound();
+      for (let i = 0; i < state.format; i++) {
+        const o = state.oppTeam[i] || {};
+        r.games[i].oppArmy = o.army || '';
+        r.games[i].oppPlayer = o.name || '';
+      }
+      trackerSave();
+      renderTracker();
+    });
+
+    $('tracker-reset-round').addEventListener('click', (e) => {
+      twoStep(e.currentTarget, 'Click again to clear scores', () => {
+        activeRound().games.forEach(g => { g.points = null; });
+        trackerSave();
+        renderTracker();
+      });
+    });
+
+    $('tracker-delete-round').addEventListener('click', (e) => {
+      twoStep(e.currentTarget, 'Click again to delete', () => {
+        const r = activeRound();
+        const idx = t().rounds.indexOf(r);
+        t().rounds.splice(idx, 1);
+        t().activeRound = t().rounds.length ? t().rounds[Math.max(0, idx - 1)].id : '';
+        trackerSave();
+        renderTracker();
+      });
+    });
+
+    const games = $('tracker-games');
+    games.addEventListener('change', (e) => {
+      const el = e.target.closest('[data-f]');
+      if (!el) return;
+      const row = el.closest('.tracker-game');
+      const i = Number(row.getAttribute('data-idx'));
+      const g = activeRound().games[i];
+      const f = el.getAttribute('data-f');
+      if (f === 'slot') g.slot = Number(el.value);
+      else if (f === 'oppArmy') g.oppArmy = el.value;
+      else if (f === 'points') {
+        g.points = el.value === '' ? null : Math.min(20, Math.max(0, Math.round(Number(el.value) || 0)));
+      }
+      trackerSave();
+      if (f !== 'oppPlayer') renderTracker();
+    });
+    games.addEventListener('input', (e) => {
+      const el = e.target.closest('[data-f]');
+      if (!el) return;
+      const i = Number(el.closest('.tracker-game').getAttribute('data-idx'));
+      const g = activeRound().games[i];
+      const f = el.getAttribute('data-f');
+      if (f === 'oppPlayer') { g.oppPlayer = el.value.slice(0, 60); trackerSave(); }
+      else if (f === 'points') {
+        if (el.value === '') g.points = null;
+        else { const n = Number(el.value); g.points = Number.isFinite(n) ? Math.min(20, Math.max(0, Math.round(n))) : null; }
+        trackerSave();
+        renderTrackerDerived();
+      }
+    });
+    games.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-act="reset-game"]');
+      if (!b) return;
+      const i = Number(b.closest('.tracker-game').getAttribute('data-idx'));
+      activeRound().games[i].points = null;
+      trackerSave();
+      renderTracker();
+    });
+
+    const settings = $('tracker-settings-body');
+    settings.addEventListener('change', (e) => {
+      const el = e.target.closest('[data-setting]');
+      if (!el || el.tagName === 'BUTTON') return;
+      const kind = el.getAttribute('data-setting');
+      const n = Number(el.value);
+      if (!Number.isFinite(n)) { renderTracker(); return; }
+      if (kind === 'winDiff') t().winDiff[state.format] = Math.min(state.format * GAME_POINTS, Math.max(1, Math.round(n)));
+      else if (kind === 'unrated') t().unrated = Math.min(20, Math.max(0, Math.round(n)));
+      else if (kind === 'pred') t().predicted[el.getAttribute('data-id')] = Math.min(20, Math.max(0, Math.round(n)));
+      trackerSave();
+      renderTracker();
+    });
+    settings.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-setting="reset"]');
+      if (!b) return;
+      const d = defaultTracker();
+      t().winDiff = d.winDiff; t().predicted = d.predicted; t().unrated = d.unrated;
+      trackerSave();
+      renderTracker();
+    });
+  }
+
   // -------------------- Player detail (captain) --------------------
   const playerDetail = { slot: -1 };
 
@@ -2568,6 +2975,7 @@
     window.addEventListener('pagehide', flushPendingNow);
     bindCaptainFullscreen();
     bindPlayerDetail();
+    bindTracker();
     bindPlayerEvents();
     bindSimulatorEvents();
     bindSetupEvents();
