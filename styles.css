@@ -1186,6 +1186,45 @@ body.has-fullscreen-panel { overflow: hidden; }
 .settings-note { margin: 0 0 14px; font-size: 13px; color: var(--ink-muted); }
 .settings-heading { margin: 16px 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-muted); }
 
+/* ===== Game tracker: turns + trends + turn chart ===== */
+.tracker-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+.chart-title { margin: 0 0 6px; font-size: 13px; font-weight: 600; text-align: center; color: var(--ink-muted); }
+.chart-note { margin: 6px auto 0; max-width: 520px; text-align: center; font-size: 12px; color: var(--ink-muted); }
+.tc-dot-win { fill: #2E7D4F; stroke: #fff; stroke-width: 1.5; }
+.tc-dot-draw { fill: #B79B2F; stroke: #fff; stroke-width: 1.5; }
+.tc-dot-loss { fill: #A8332A; stroke: #fff; stroke-width: 1.5; }
+.tc-path { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.tc-pt { font-size: 12px; font-weight: 700; fill: var(--ink); }
+.tc-axis-faint { opacity: .4; }
+.tg-status.is-proj { background: var(--brass-pale); border-color: var(--brass); color: var(--ink); }
+.tg-turns { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.tg-turns-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.tg-sub { font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-muted); }
+.tg-vp { flex: 1 1 auto; font-size: 13px; color: var(--ink-muted); }
+.tg-turn-grid { display: grid; grid-template-columns: 38px repeat(5, minmax(0, 1fr)); gap: 6px; align-items: center; }
+.tg-turn-h { font-size: 11px; font-weight: 700; text-align: center; color: var(--ink-muted); }
+.tg-side { font-size: 12px; font-weight: 600; color: var(--ink-muted); }
+.tg-turn-grid .input { min-width: 0; padding: 8px 4px; text-align: center; }
+.tg-trends { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; margin-top: 12px; }
+.trend-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.trend-name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--ink-muted); }
+.trend-btn {
+  width: 40px; height: 36px; padding: 0; font-size: 20px; line-height: 1; font-weight: 700;
+  color: var(--ink); background: var(--white); border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+}
+.trend-btn:hover { border-color: var(--brass); }
+.trend-btn.trend-up.on { background: #2E7D4F; border-color: #2E7D4F; color: #fff; }
+.trend-btn.trend-down.on { background: #A8332A; border-color: #A8332A; color: #fff; }
+
+/* ===== Game tracker: top controls ===== */
+.tg-head { flex-wrap: wrap; gap: 8px 12px; }
+.tg-head-left { display: flex; align-items: center; gap: 10px; }
+.tg-head-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tg-turn-btn { min-width: 128px; font-weight: 600; color: var(--ink); background: var(--white); border: 1px solid var(--line); }
+.tg-turn-btn.is-live { background: var(--brass-pale); border-color: var(--brass); }
+.tg-turn-h.is-current-turn { color: var(--ink); background: var(--brass-pale); border-radius: 4px; }
+.tg-turn-grid .input.is-current-turn { border-color: var(--brass); box-shadow: 0 0 0 1px var(--brass); }
+
 /* ===== Mobile (phones) ===== */
 @media (max-width: 720px) {
   /* --- Header: compact brand bar --- */
@@ -1371,4 +1410,19 @@ html { -webkit-text-size-adjust: 100%; }
   .tracker-settings summary { padding: 14px; }
   .tracker-settings-body { padding: 0 14px 16px; }
   .verdict-label { font-size: 18px; }
+}
+
+@media (max-width: 900px) {
+  .tracker-charts { grid-template-columns: 1fr; gap: 16px; }
+}
+@media (max-width: 720px) {
+  .trend-btn { width: 44px; height: 44px; }
+  .tg-turn-grid { grid-template-columns: 32px repeat(5, minmax(0, 1fr)); gap: 4px; }
+  .tg-turn-grid .input { padding: 8px 2px; }
+  .tg-turns-head .btn { margin-left: auto; }
+}
+
+@media (max-width: 720px) {
+  .tg-head-actions { width: 100%; }
+  .tg-head-actions .btn { flex: 1 1 0; }
 }

@@ -8,7 +8,7 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>WTC 40K Pairing Matrix</title>
-  <link rel="stylesheet" href="styles.css?v=20261218-14" />
+  <link rel="stylesheet" href="styles.css?v=20261218-16" />
 </head>
 <body>
   <div class="app-shell">
@@ -242,11 +242,21 @@
           <div class="panel-header">
             <div>
               <h3 class="panel-title">Overall points</h3>
-              <p class="panel-sub">Team totals for this round. The shaded band is the draw zone; a bar above the top line wins the round.</p>
+              <p class="panel-sub">Team totals for this round, projected from your matrix, the turn scores and the trend arrows. The shaded band is the draw zone; above the green line wins the round.</p>
             </div>
           </div>
           <div class="panel-body">
-            <div class="tracker-chart" id="tracker-chart"></div>
+            <div class="tracker-charts">
+              <div>
+                <h4 class="chart-title">Projected totals now</h4>
+                <div class="tracker-chart" id="tracker-chart"></div>
+              </div>
+              <div>
+                <h4 class="chart-title">Projection by turn</h4>
+                <div class="tracker-chart" id="tracker-turn-chart"></div>
+                <p class="chart-note" id="tracker-turn-note"></p>
+              </div>
+            </div>
             <div class="tracker-verdict" id="tracker-verdict"></div>
           </div>
         </div>
@@ -255,7 +265,7 @@
           <div class="panel-header">
             <div>
               <h3 class="panel-title">Games</h3>
-              <p class="panel-sub">Pick the pairing, then enter your points out of 20 once the game ends. Leave it blank to keep the prediction.</p>
+              <p class="panel-sub">Pick the pairing, tap the turn button as the game moves on and log victory points per turn. The score is projected until all five turns are in; Fill locks in the current projection, or type your own final score out of 20.</p>
             </div>
           </div>
           <div class="panel-body">
@@ -628,7 +638,7 @@
   </div>
 
   <script src="config.js?v=20261218-10"></script>
-  <script src="app.js?v=20261218-15"></script>
+  <script src="app.js?v=20261218-17"></script>
 </body>
 </html>
 

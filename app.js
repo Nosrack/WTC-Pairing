@@ -49,9 +49,10 @@
 
   // Game tracker: points out of 20 predicted for our player, keyed by rating id
   const DEFAULT_PREDICTED = { booyah: 18, good: 13, draw: 10, volatile: 0, bad: 4 };
+  const TURNS = 5; // battle rounds per game
 
   function defaultTracker() {
-    return { rounds: [], activeRound: '', winDiff: { 5: 6, 8: 12 }, predicted: Object.assign({}, DEFAULT_PREDICTED), unrated: 10 };
+    return { rounds: [], activeRound: '', winDiff: { 5: 6, 8: 12 }, predicted: Object.assign({}, DEFAULT_PREDICTED), unrated: 10, vpStep: 5, trendVp: 2 };
   }
 
   function normalizeTracker(t) {
@@ -63,6 +64,8 @@
     out.winDiff[5] = num(t.winDiff && t.winDiff[5], 1, 100, d.winDiff[5]);
     out.winDiff[8] = num(t.winDiff && t.winDiff[8], 1, 160, d.winDiff[8]);
     out.unrated = num(t.unrated, 0, 20, d.unrated);
+    out.vpStep = num(t.vpStep, 1, 20, d.vpStep);
+    out.trendVp = num(t.trendVp, 0, 20, d.trendVp);
     if (t.predicted && typeof t.predicted === 'object') {
       Object.keys(t.predicted).forEach(k => { out.predicted[k] = num(t.predicted[k], 0, 20, d.predicted[k] !== undefined ? d.predicted[k] : 10); });
     }
@@ -71,13 +74,27 @@
         id: String(r.id || ('r' + ri + Math.random().toString(36).slice(2, 6))),
         name: String(r.name || ('Round ' + (ri + 1))).slice(0, 40),
         opponent: String(r.opponent || '').slice(0, 60),
-        games: (Array.isArray(r.games) ? r.games : []).slice(0, 8).map((g, i) => ({
-          slot: (g && Number.isInteger(g.slot) && g.slot >= 0) ? g.slot : i,
-          oppArmy: String((g && g.oppArmy) || ''),
-          oppPlayer: String((g && g.oppPlayer) || '').slice(0, 60),
-          points: (g && g.points !== null && g.points !== undefined && g.points !== '' && Number.isFinite(Number(g.points)))
-            ? Math.min(20, Math.max(0, Math.round(Number(g.points)))) : null
-        }))
+        games: (Array.isArray(r.games) ? r.games : []).slice(0, 8).map((g, i) => {
+          g = (g && typeof g === 'object') ? g : {};
+          const vp = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)))
+            ? Math.min(99, Math.max(0, Math.round(Number(v)))) : null;
+          const tr = v => (Number(v) > 0 ? 1 : (Number(v) < 0 ? -1 : 0));
+          const turns = [];
+          for (let k = 0; k < TURNS; k++) {
+            const tt = (Array.isArray(g.turns) && g.turns[k] && typeof g.turns[k] === 'object') ? g.turns[k] : {};
+            turns.push({ us: vp(tt.us), opp: vp(tt.opp) });
+          }
+          return {
+            slot: (Number.isInteger(g.slot) && g.slot >= 0) ? g.slot : i,
+            oppArmy: String(g.oppArmy || ''),
+            oppPlayer: String(g.oppPlayer || '').slice(0, 60),
+            points: (g.points !== null && g.points !== undefined && g.points !== '' && Number.isFinite(Number(g.points)))
+              ? Math.min(20, Math.max(0, Math.round(Number(g.points)))) : null,
+            turns,
+            turn: (Number.isInteger(g.turn) && g.turn >= 0 && g.turn <= TURNS) ? g.turn : 0,
+            trendUs: tr(g.trendUs)
+          };
+        })
       }));
     }
     return out;
@@ -2427,7 +2444,12 @@
   const GAME_POINTS = 20;
   const RESULT_TEXT = { win: 'Win', draw: 'Draw', loss: 'Loss' };
 
-  function blankGame(i) { return { slot: i, oppArmy: '', oppPlayer: '', points: null }; }
+  function blankTurns() {
+    const a = [];
+    for (let i = 0; i < TURNS; i++) a.push({ us: null, opp: null });
+    return a;
+  }
+  function blankGame(i) { return { slot: i, oppArmy: '', oppPlayer: '', points: null, turns: blankTurns(), turn: 0, trendUs: 0 }; }
 
   function newTrackerRound(num) {
     const games = [];
@@ -2469,27 +2491,156 @@
     return { id, rated: true, points: predictedPointsFor(id) };
   }
 
+  function slotFor(g, i) {
+    return (Number.isInteger(g.slot) && g.slot >= 0 && g.slot < state.myTeam.length) ? g.slot : i;
+  }
+
+  // Victory points logged per turn. Only the first `upTo` turns count (used for the history chart).
+  function turnStats(g, upTo) {
+    const turns = Array.isArray(g.turns) ? g.turns : [];
+    let logged = 0;
+    for (let i = 0; i < TURNS; i++) {
+      const tt = turns[i];
+      if (tt && (Number.isFinite(tt.us) || Number.isFinite(tt.opp))) logged = i + 1;
+    }
+    const n = Math.min(logged, upTo === undefined ? TURNS : upTo);
+    let us = 0, opp = 0, complete = true;
+    for (let i = 0; i < TURNS; i++) {
+      const tt = turns[i] || {};
+      if (!Number.isFinite(tt.us) || !Number.isFinite(tt.opp)) complete = false;
+      if (i < n) { us += Number.isFinite(tt.us) ? tt.us : 0; opp += Number.isFinite(tt.opp) ? tt.opp : 0; }
+    }
+    return { k: n, logged, us, opp, diff: us - opp, complete };
+  }
+
+  // VP difference -> shift away from 10-10 on the 20-point scale (default: 5-VP bands, max 10)
+  function diffToShift(diff, step) {
+    const a = Math.abs(diff);
+    if (a <= step) return 0;
+    const s = Math.min(10, Math.ceil((a - step) / step));
+    return diff < 0 ? -s : s;
+  }
+  // Middle of the VP band that a matrix prediction corresponds to (so 13 points maps back to 13)
+  function expectedDiff(points, step) {
+    const s = points - 10;
+    return s === 0 ? 0 : Math.sign(s) * step * (Math.abs(s) + 0.5);
+  }
+
+  // Projected final game score for our player after `n` logged turns.
+  // Starts at the matrix prediction and leans more on the real VP pace with every turn played.
+  // `live` adds the trend arrow, which only affects turns still to come after the selected current turn.
+  function projectedPoints(g, pr, n, live) {
+    const step = state.tracker.vpStep;
+    const ts = turnStats(g, n);
+    const E = expectedDiff(pr.points, step);
+    const w = ts.k / TURNS;
+    const rate = (1 - w) * (E / TURNS) + (ts.k > 0 ? w * (ts.diff / ts.k) : 0);
+    const elapsed = live ? Math.max(ts.k, (g.turn || 0) - 1) : ts.k;
+    const future = TURNS - elapsed;
+    const trend = live ? (g.trendUs || 0) : 0;
+    const projDiff = ts.diff + (TURNS - ts.k) * rate + trend * state.tracker.trendVp * future;
+    return { projDiff, us: Math.min(GAME_POINTS, Math.max(0, 10 + diffToShift(projDiff, step))) };
+  }
+
   function gameResult(g, i) {
-    const slot = (Number.isInteger(g.slot) && g.slot >= 0 && g.slot < state.myTeam.length) ? g.slot : i;
+    const slot = slotFor(g, i);
     const pr = predictionFor(slot, g.oppArmy);
-    const final = Number.isFinite(g.points);
-    const us = final ? Math.min(GAME_POINTS, Math.max(0, g.points)) : pr.points;
-    return { slot, pr, final, us, them: GAME_POINTS - us };
+    const ts = turnStats(g);
+    const proj = ts.complete
+      ? Math.min(GAME_POINTS, Math.max(0, 10 + diffToShift(ts.diff, state.tracker.vpStep)))
+      : projectedPoints(g, pr, TURNS, true).us;
+    const typed = Number.isFinite(g.points);
+    const turn = Math.max(ts.logged, g.turn || 0);
+    let source;
+    if (typed) source = 'score';
+    else if (ts.complete) source = 'turns';
+    else if (turn > 0) source = 'projected';
+    else source = (g.trendUs || 0) !== 0 ? 'trend' : 'matrix';
+    const us = typed ? Math.min(GAME_POINTS, Math.max(0, g.points)) : proj;
+    return { slot, pr, final: typed || ts.complete, source, us, them: GAME_POINTS - us, proj, turn, k: ts.logged,
+      vp: { us: ts.us, opp: ts.opp, diff: ts.diff } };
+  }
+
+  function gameStatusText(r) {
+    if (r.source === 'score') return 'Final';
+    if (r.source === 'turns') return 'Final (turns)';
+    if (r.source === 'projected') return 'Turn ' + r.turn;
+    if (r.source === 'trend') return 'Trend adjusted';
+    return 'Predicted';
+  }
+
+  function turnButtonText(g) {
+    const t = g.turn || 0;
+    return t === 0 ? 'Turn: not started' : 'Turn ' + t + ' of ' + TURNS;
   }
 
   function roundTotals(round) {
     const n = state.format;
-    let us = 0, them = 0, finals = 0;
+    let us = 0, them = 0, finals = 0, cur = 0;
     for (let i = 0; i < n; i++) {
       const r = gameResult(round.games[i] || blankGame(i), i);
       us += r.us; them += r.them; if (r.final) finals++;
+      if (r.turn > cur) cur = r.turn;
     }
     const total = n * GAME_POINTS;
     const wd = trackerWinDiff();
     const diff = us - them;
     const result = diff >= wd ? 'win' : (diff <= -wd ? 'loss' : 'draw');
     const winLine = Math.ceil((total + wd) / 2);
-    return { us, them, diff, finals, n, total, wd, result, winLine, lossLine: total - winLine, allFinal: finals === n };
+    return { us, them, diff, finals, n, total, wd, result, winLine, lossLine: total - winLine, allFinal: finals === n, cur };
+  }
+
+  function resultFor(usTotal, t) {
+    const d = 2 * usTotal - t.total;
+    return d >= t.wd ? 'win' : (d <= -t.wd ? 'loss' : 'draw');
+  }
+
+  // Projected team total after each turn (turn 0 = matrix only). The last point is the live total.
+  function trackerTurnHistory(round, t) {
+    const pts = [];
+    for (let turn = 0; turn <= t.cur; turn++) {
+      if (turn === t.cur) { pts.push(t.us); continue; }
+      let us = 0;
+      for (let i = 0; i < state.format; i++) {
+        const g = round.games[i] || blankGame(i);
+        us += projectedPoints(g, predictionFor(slotFor(g, i), g.oppArmy), turn, false).us;
+      }
+      pts.push(us);
+    }
+    return pts;
+  }
+
+  function trackerTurnChartSvg(hist, t) {
+    const W = 440, H = 256, L = 44, R = 78, T = 20, B = 40;
+    const pw = W - L - R, ph = H - T - B;
+    const pad = t.total * 0.08;
+    let lo = Math.max(0, Math.floor(Math.min(t.lossLine, ...hist) - pad));
+    let hi = Math.min(t.total, Math.ceil(Math.max(t.winLine, ...hist) + pad));
+    if (hi - lo < 12) { lo = Math.max(0, lo - 6); hi = Math.min(t.total, hi + 6); }
+    const y = v => T + ph * (1 - (v - lo) / (hi - lo));
+    const x = i => L + pw * (i / TURNS);
+    let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Projected team total by turn. Latest projection ${hist[hist.length - 1]} of ${t.total}. Win line ${t.winLine}.">`;
+    for (let j = 0; j <= 4; j++) {
+      const v = Math.round(lo + (hi - lo) * j / 4);
+      s += `<line class="tc-grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>`;
+      s += `<text class="tc-axis" x="${L - 6}" y="${y(v) + 3}" text-anchor="end">${v}</text>`;
+    }
+    s += `<rect class="tc-band" x="${L}" y="${y(t.winLine)}" width="${pw}" height="${Math.max(0, y(t.lossLine) - y(t.winLine))}"/>`;
+    s += `<line class="tc-line-win" x1="${L}" x2="${W - R}" y1="${y(t.winLine)}" y2="${y(t.winLine)}"/>`;
+    s += `<line class="tc-line-loss" x1="${L}" x2="${W - R}" y1="${y(t.lossLine)}" y2="${y(t.lossLine)}"/>`;
+    const close = (y(t.lossLine) - y(t.winLine)) < 12;
+    s += `<text class="tc-line-label-win" x="${W - R + 6}" y="${y(t.winLine) + (close ? -1 : 3)}">Win ${t.winLine}+</text>`;
+    s += `<text class="tc-line-label-loss" x="${W - R + 6}" y="${y(t.lossLine) + (close ? 10 : 3)}">Loss ${t.lossLine}−</text>`;
+    if (hist.length > 1) s += `<polyline class="tc-path" points="${hist.map((v, i) => x(i) + ',' + y(v)).join(' ')}"/>`;
+    hist.forEach((v, i) => {
+      s += `<circle class="tc-dot-${resultFor(v, t)}" cx="${x(i)}" cy="${y(v)}" r="5"/>`;
+      s += `<text class="tc-pt" x="${x(i)}" y="${y(v) - 10}" text-anchor="middle">${v}</text>`;
+    });
+    for (let i = 0; i <= TURNS; i++) {
+      s += `<text class="tc-axis${i > t.cur ? ' tc-axis-faint' : ''}" x="${x(i)}" y="${H - 16}" text-anchor="middle">${i === 0 ? 'Start' : 'T' + i}</text>`;
+    }
+    s += '</svg>';
+    return s;
   }
 
   function trackerChartSvg(t) {
@@ -2530,6 +2681,18 @@
     }).join('');
   }
 
+  function trendGroup(side, name, val) {
+    const btn = (dir, label, cls, word) =>
+      `<button type="button" class="trend-btn ${cls}${val === dir ? ' on' : ''}" data-act="trend" data-side="${side}" data-dir="${dir}" aria-pressed="${val === dir}" aria-label="${esc(name)} trending ${word}">${label}</button>`;
+    return `<div class="trend-group"><span class="trend-name">${esc(name)} trend</span>${btn(-1, '−', 'trend-down', 'down')}${btn(1, '+', 'trend-up', 'up')}</div>`;
+  }
+
+  function vpSummaryText(r) {
+    if (r.k === 0) return 'No turns logged yet';
+    const d = r.vp.diff;
+    return `VP ${r.vp.us} – ${r.vp.opp} (${d > 0 ? '+' : ''}${d}) after turn ${r.k}`;
+  }
+
   function renderTrackerGames(round) {
     const slotOpts = state.myTeam.map((p, k) =>
       `<option value="${k}">${esc(p.name || ('Player ' + (k + 1)))} (${esc(p.army || 'no army')})</option>`).join('');
@@ -2545,11 +2708,23 @@
       if (!g.oppArmy) pred = `<span>Pick an opponent army to see the matrix prediction</span>`;
       else if (r.pr.rated) pred = `<span class="cell-pill cell-${esc(ratingClass(r.pr.id))}">${esc(ratingLabel(r.pr.id))}</span><span>predicts ${r.pr.points} points</span>`;
       else pred = `<span class="cell-pill cell-unknown">No rating</span><span>defaults to ${r.pr.points} points</span>`;
+      const ourName = (state.myTeam[r.slot] && state.myTeam[r.slot].name) || ('Player ' + (r.slot + 1));
+      let grid = '<span></span>' + g.turns.map((_, k) => `<span class="tg-turn-h${(g.turn || 0) === k + 1 ? ' is-current-turn' : ''}" data-t="${k}">T${k + 1}</span>`).join('');
+      ['us', 'opp'].forEach(side => {
+        grid += `<span class="tg-side">${side === 'us' ? 'You' : 'Opp'}</span>` + g.turns.map((tt, k) =>
+          `<input class="input${(g.turn || 0) === k + 1 ? ' is-current-turn' : ''}" type="number" inputmode="numeric" min="0" max="99" step="1" data-f="turn" data-t="${k}" data-side="${side}" aria-label="Turn ${k + 1} ${side === 'us' ? 'your' : 'opponent'} victory points" value="${Number.isFinite(tt[side]) ? tt[side] : ''}" />`).join('');
+      });
       html += `
         <div class="tracker-game" data-idx="${i}">
           <div class="tg-head">
-            <span class="tg-num">Game ${i + 1}</span>
-            <span class="tg-status${r.final ? ' is-final' : ''}">${r.final ? 'Final' : 'Predicted'}</span>
+            <div class="tg-head-left">
+              <span class="tg-num">Game ${i + 1}</span>
+              <span class="tg-status${r.final ? ' is-final' : (r.source === 'matrix' ? '' : ' is-proj')}">${gameStatusText(r)}</span>
+            </div>
+            <div class="tg-head-actions">
+              <button type="button" class="btn btn-small tg-turn-btn${(g.turn || 0) > 0 ? ' is-live' : ''}" data-act="cycle-turn" aria-label="Current turn: ${(g.turn || 0) === 0 ? 'not started' : g.turn + ' of ' + TURNS}. Tap for the next turn.">${turnButtonText(g)}</button>
+              <button type="button" class="btn btn-ghost btn-small" data-act="fill-projection">Fill ${r.proj} – ${GAME_POINTS - r.proj}</button>
+            </div>
           </div>
           <div class="tg-fields">
             <label class="field"><span class="field-label">Your player</span>
@@ -2561,12 +2736,23 @@
           </div>
           <div class="tg-score-row">
             <div class="tg-pred">${pred}</div>
-            <label class="field"><span class="field-label">Your points (0–20)</span>
+            <label class="field"><span class="field-label">Final points (0–20)</span>
               <input class="input" type="number" inputmode="numeric" min="0" max="20" step="1" data-f="points"
-                placeholder="${r.pr.points}" value="${Number.isFinite(g.points) ? g.points : ''}" /></label>
+                placeholder="${r.us}" value="${Number.isFinite(g.points) ? g.points : ''}" /></label>
             <div class="tg-split-wrap"><div class="tg-split"><strong>${r.us}</strong> – ${r.them}</div>
               <div class="tg-bar"><div class="tg-bar-fill" style="width:${(r.us / GAME_POINTS) * 100}%"></div></div></div>
-            <button type="button" class="btn btn-ghost btn-small" data-act="reset-game">Use prediction</button>
+            <button type="button" class="btn btn-ghost btn-small" data-act="reset-game">Use projection</button>
+          </div>
+          <div class="tg-turns">
+            <div class="tg-turns-head">
+              <span class="tg-sub">Turns · victory points</span>
+              <span class="tg-vp">${vpSummaryText(r)}</span>
+              <button type="button" class="btn btn-ghost btn-small" data-act="clear-turns">Clear turns</button>
+            </div>
+            <div class="tg-turn-grid">${grid}</div>
+            <div class="tg-trends">
+              ${trendGroup('us', ourName, g.trendUs || 0)}
+            </div>
           </div>
         </div>`;
     }
@@ -2599,6 +2785,7 @@
     const t = state.tracker;
     const n = state.format, total = n * GAME_POINTS, wd = trackerWinDiff();
     const winLine = Math.ceil((total + wd) / 2);
+    const step = t.vpStep;
     let html = `<p class="settings-note">A round is won when a team finishes at least ${wd} points ahead, which means ${winLine}+ of ${total} points (${total - winLine} or fewer is a loss). Anything closer is a draw.</p>
       <div class="settings-grid">
         <label class="field"><span class="field-label">Win differential (${n}-man)</span>
@@ -2613,6 +2800,14 @@
     html += `<label class="field"><span class="field-label">No rating yet</span>
         <input class="input" type="number" min="0" max="20" step="1" data-setting="unrated" value="${t.unrated}" /></label>
       </div>
+      <p class="settings-heading">Turn tracking</p>
+      <p class="settings-note">Victory points convert to the 20-point scale in ${step}-VP bands: a gap of up to ${step} VP is 10–10, ${step + 1}–${step * 2} VP is 11–9, and so on up to 20–0. Until all five turns are in, a game is projected from its matrix prediction and the VP pace so far (the more turns played, the more the pace counts). The trend arrow shifts the projection by the VP value below for every turn still to come after the current turn.</p>
+      <div class="settings-grid">
+        <label class="field"><span class="field-label">VP gap per game point</span>
+          <input class="input" type="number" min="1" max="20" step="1" data-setting="vpStep" value="${step}" /></label>
+        <label class="field"><span class="field-label">Trend effect (VP per remaining turn)</span>
+          <input class="input" type="number" min="0" max="20" step="1" data-setting="trendVp" value="${t.trendVp}" /></label>
+      </div>
       <button type="button" class="btn btn-ghost btn-small" data-setting="reset">Reset scoring defaults</button>`;
     $('tracker-settings-body').innerHTML = html;
   }
@@ -2622,21 +2817,46 @@
     round = round || ensureTrackerRound();
     const t = roundTotals(round);
     $('tracker-chart').innerHTML = trackerChartSvg(t);
+    const hist = trackerTurnHistory(round, t);
+    $('tracker-turn-chart').innerHTML = trackerTurnChartSvg(hist, t);
+    $('tracker-turn-note').textContent = t.cur === 0
+      ? 'Log turn scores in the games below and this line will move with the match.'
+      : 'Latest point includes trend arrows and any typed final scores; earlier points use matrix and turn scores only.';
     const sign = t.diff > 0 ? '+' : '';
     const label = t.allFinal ? ('Final result: ' + RESULT_TEXT[t.result]) : ('Predicting ' + t.result);
     const v = $('tracker-verdict');
     v.className = 'tracker-verdict verdict-' + t.result;
+    const turnText = t.cur > 0 ? `furthest game on turn ${t.cur}` : 'no turns started';
     v.innerHTML = `<span class="verdict-label">${label}</span>
-      <span class="verdict-sub">${t.us} – ${t.them} · differential ${sign}${t.diff} · win or loss needs ±${t.wd} (${t.winLine}+ of ${t.total}) · ${t.finals} of ${t.n} games final</span>`;
+      <span class="verdict-sub">${t.us} – ${t.them} · differential ${sign}${t.diff} · win or loss needs ±${t.wd} (${t.winLine}+ of ${t.total}) · ${t.finals} of ${t.n} games final · ${turnText}</span>`;
     for (let i = 0; i < state.format; i++) {
       const row = document.querySelector(`.tracker-game[data-idx="${i}"]`);
       if (!row) continue;
-      const r = gameResult(round.games[i], i);
+      const g = round.games[i];
+      const r = gameResult(g, i);
       const st = row.querySelector('.tg-status');
-      st.textContent = r.final ? 'Final' : 'Predicted';
+      st.textContent = gameStatusText(r);
       st.classList.toggle('is-final', r.final);
+      st.classList.toggle('is-proj', !r.final && r.source !== 'matrix');
+      const tb = row.querySelector('[data-act="cycle-turn"]');
+      tb.textContent = turnButtonText(g);
+      tb.classList.toggle('is-live', (g.turn || 0) > 0);
+      tb.setAttribute('aria-label', 'Current turn: ' + ((g.turn || 0) === 0 ? 'not started' : g.turn + ' of ' + TURNS) + '. Tap for the next turn.');
+      row.querySelector('[data-act="fill-projection"]').textContent = `Fill ${r.proj} – ${GAME_POINTS - r.proj}`;
+      row.querySelectorAll('[data-t]').forEach(el => {
+        el.classList.toggle('is-current-turn', Number(el.getAttribute('data-t')) + 1 === (g.turn || 0));
+      });
       row.querySelector('.tg-split').innerHTML = `<strong>${r.us}</strong> – ${r.them}`;
       row.querySelector('.tg-bar-fill').style.width = ((r.us / GAME_POINTS) * 100) + '%';
+      row.querySelector('.tg-vp').textContent = vpSummaryText(r);
+      const pts = row.querySelector('input[data-f="points"]');
+      if (pts) pts.placeholder = String(r.us);
+      row.querySelectorAll('.trend-btn').forEach(b => {
+        const val = g.trendUs || 0;
+        const on = val === Number(b.getAttribute('data-dir'));
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
     }
     renderTrackerTabs(round);
     renderTrackerSummary(round);
@@ -2703,8 +2923,8 @@
     });
 
     $('tracker-reset-round').addEventListener('click', (e) => {
-      twoStep(e.currentTarget, 'Click again to clear scores', () => {
-        activeRound().games.forEach(g => { g.points = null; });
+      twoStep(e.currentTarget, 'Click again to clear everything', () => {
+        activeRound().games.forEach(g => { g.points = null; g.turns = blankTurns(); g.turn = 0; g.trendUs = 0; });
         trackerSave();
         renderTracker();
       });
@@ -2722,13 +2942,18 @@
     });
 
     const games = $('tracker-games');
+    const gameOf = (el) => {
+      const i = Number(el.closest('.tracker-game').getAttribute('data-idx'));
+      const g = activeRound().games[i];
+      if (!Array.isArray(g.turns)) g.turns = blankTurns();
+      return g;
+    };
     games.addEventListener('change', (e) => {
       const el = e.target.closest('[data-f]');
       if (!el) return;
-      const row = el.closest('.tracker-game');
-      const i = Number(row.getAttribute('data-idx'));
-      const g = activeRound().games[i];
+      const g = gameOf(el);
       const f = el.getAttribute('data-f');
+      if (f === 'turn') { trackerSave(); return; }
       if (f === 'slot') g.slot = Number(el.value);
       else if (f === 'oppArmy') g.oppArmy = el.value;
       else if (f === 'points') {
@@ -2740,8 +2965,7 @@
     games.addEventListener('input', (e) => {
       const el = e.target.closest('[data-f]');
       if (!el) return;
-      const i = Number(el.closest('.tracker-game').getAttribute('data-idx'));
-      const g = activeRound().games[i];
+      const g = gameOf(el);
       const f = el.getAttribute('data-f');
       if (f === 'oppPlayer') { g.oppPlayer = el.value.slice(0, 60); trackerSave(); }
       else if (f === 'points') {
@@ -2749,15 +2973,39 @@
         else { const n = Number(el.value); g.points = Number.isFinite(n) ? Math.min(20, Math.max(0, Math.round(n))) : null; }
         trackerSave();
         renderTrackerDerived();
+      } else if (f === 'turn') {
+        const side = el.getAttribute('data-side') === 'opp' ? 'opp' : 'us';
+        const k = Number(el.getAttribute('data-t'));
+        const n = Number(el.value);
+        g.turns[k][side] = (el.value === '' || !Number.isFinite(n)) ? null : Math.min(99, Math.max(0, Math.round(n)));
+        const logged = turnStats(g).logged;
+        if ((g.turn || 0) < logged) g.turn = logged; // scoring turn 3 means the game is at least on turn 3
+        trackerSave();
+        renderTrackerDerived();
       }
     });
     games.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-act="reset-game"]');
+      const b = e.target.closest('[data-act]');
       if (!b) return;
+      const act = b.getAttribute('data-act');
       const i = Number(b.closest('.tracker-game').getAttribute('data-idx'));
-      activeRound().games[i].points = null;
-      trackerSave();
-      renderTracker();
+      const g = gameOf(b);
+      if (act === 'reset-game') { g.points = null; trackerSave(); renderTracker(); }
+      else if (act === 'clear-turns') { g.turns = blankTurns(); g.turn = 0; g.trendUs = 0; trackerSave(); renderTracker(); }
+      else if (act === 'cycle-turn') {
+        g.turn = ((g.turn || 0) + 1) % (TURNS + 1);
+        trackerSave();
+        renderTrackerDerived();
+      } else if (act === 'fill-projection') {
+        g.points = gameResult(g, i).proj;
+        trackerSave();
+        renderTracker();
+      } else if (act === 'trend') {
+        const dir = Number(b.getAttribute('data-dir'));
+        g.trendUs = g.trendUs === dir ? 0 : dir;
+        trackerSave();
+        renderTrackerDerived();
+      }
     });
 
     const settings = $('tracker-settings-body');
@@ -2769,6 +3017,8 @@
       if (!Number.isFinite(n)) { renderTracker(); return; }
       if (kind === 'winDiff') t().winDiff[state.format] = Math.min(state.format * GAME_POINTS, Math.max(1, Math.round(n)));
       else if (kind === 'unrated') t().unrated = Math.min(20, Math.max(0, Math.round(n)));
+      else if (kind === 'vpStep') t().vpStep = Math.min(20, Math.max(1, Math.round(n)));
+      else if (kind === 'trendVp') t().trendVp = Math.min(20, Math.max(0, Math.round(n)));
       else if (kind === 'pred') t().predicted[el.getAttribute('data-id')] = Math.min(20, Math.max(0, Math.round(n)));
       trackerSave();
       renderTracker();
@@ -2777,7 +3027,7 @@
       const b = e.target.closest('button[data-setting="reset"]');
       if (!b) return;
       const d = defaultTracker();
-      t().winDiff = d.winDiff; t().predicted = d.predicted; t().unrated = d.unrated;
+      t().winDiff = d.winDiff; t().predicted = d.predicted; t().unrated = d.unrated; t().vpStep = d.vpStep; t().trendVp = d.trendVp;
       trackerSave();
       renderTracker();
     });
