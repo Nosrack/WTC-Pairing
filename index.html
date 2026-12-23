@@ -8,7 +8,7 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>WTC 40K Pairing Matrix</title>
-  <link rel="stylesheet" href="styles.css?v=20261218-16" />
+  <link rel="stylesheet" href="styles.css?v=20261218-17" />
 </head>
 <body>
   <div class="app-shell">
@@ -208,11 +208,16 @@
       </section>
       <!-- GAME TRACKER VIEW -->
       <section class="view" id="tracker-view">
-        <div class="panel">
+        <p class="tracker-sync-note" id="tracker-sync-note" aria-live="polite"></p>
+        <div class="tracker-viewer-banner tracker-player-only" id="tracker-viewer-banner" hidden></div>
+        <div class="panel tracker-player-only" id="tracker-wait-panel" hidden>
+          <div class="panel-body"><p class="tracker-wait-text" id="tracker-wait-text">Connecting to your captain…</p></div>
+        </div>
+        <div class="panel tracker-captain-only">
           <div class="panel-header">
             <div>
               <h3 class="panel-title">Rounds</h3>
-              <p class="panel-sub">Each round is a team match. Games start from your matrix predictions and switch to real scores as you enter them. Saved on this device.</p>
+              <p class="panel-sub">Each round is a team match. Games start from your matrix predictions and switch to real scores as you enter them. Players see only their own game from the active round and update it live; your tracker is saved on this device.</p>
             </div>
             <div class="panel-header-actions">
               <button class="btn btn-primary btn-small" id="tracker-add-round" type="button">+ Add round</button>
@@ -238,7 +243,7 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel tracker-live-panel">
           <div class="panel-header">
             <div>
               <h3 class="panel-title">Overall points</h3>
@@ -261,11 +266,11 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel tracker-live-panel">
           <div class="panel-header">
             <div>
               <h3 class="panel-title">Games</h3>
-              <p class="panel-sub">Pick the pairing, tap the turn button as the game moves on and log victory points per turn. The score is projected until all five turns are in; Fill locks in the current projection, or type your own final score out of 20.</p>
+              <p class="panel-sub">Pick the pairing, tap the turn button as the game moves on and note your running score after each turn. Fill drops the current projection into the current turn&#39;s box and moves to the next turn. The game is final once turn 5 is filled, or type your own score out of 20.</p>
             </div>
           </div>
           <div class="panel-body">
@@ -273,7 +278,7 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel tracker-captain-only">
           <div class="panel-header">
             <div>
               <h3 class="panel-title">Event summary</h3>
@@ -288,7 +293,7 @@
           </div>
         </div>
 
-        <div class="panel">
+        <div class="panel tracker-captain-only">
           <details class="tracker-settings" id="tracker-settings">
             <summary>Scoring settings</summary>
             <div class="tracker-settings-body" id="tracker-settings-body"></div>
@@ -638,7 +643,7 @@
   </div>
 
   <script src="config.js?v=20261218-10"></script>
-  <script src="app.js?v=20261218-17"></script>
+  <script src="app.js?v=20261218-20"></script>
 </body>
 </html>
 

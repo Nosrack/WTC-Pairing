@@ -52,7 +52,7 @@
   const TURNS = 5; // battle rounds per game
 
   function defaultTracker() {
-    return { rounds: [], activeRound: '', winDiff: { 5: 6, 8: 12 }, predicted: Object.assign({}, DEFAULT_PREDICTED), unrated: 10, vpStep: 5, trendVp: 2 };
+    return { rounds: [], activeRound: '', winDiff: { 5: 6, 8: 12 }, predicted: Object.assign({}, DEFAULT_PREDICTED), unrated: 10, trendPts: 0.5 };
   }
 
   function normalizeTracker(t) {
@@ -64,8 +64,8 @@
     out.winDiff[5] = num(t.winDiff && t.winDiff[5], 1, 100, d.winDiff[5]);
     out.winDiff[8] = num(t.winDiff && t.winDiff[8], 1, 160, d.winDiff[8]);
     out.unrated = num(t.unrated, 0, 20, d.unrated);
-    out.vpStep = num(t.vpStep, 1, 20, d.vpStep);
-    out.trendVp = num(t.trendVp, 0, 20, d.trendVp);
+    const tp = Number(t.trendPts);
+    out.trendPts = Number.isFinite(tp) ? Math.min(10, Math.max(0, Math.round(tp * 2) / 2)) : d.trendPts;
     if (t.predicted && typeof t.predicted === 'object') {
       Object.keys(t.predicted).forEach(k => { out.predicted[k] = num(t.predicted[k], 0, 20, d.predicted[k] !== undefined ? d.predicted[k] : 10); });
     }
@@ -76,13 +76,12 @@
         opponent: String(r.opponent || '').slice(0, 60),
         games: (Array.isArray(r.games) ? r.games : []).slice(0, 8).map((g, i) => {
           g = (g && typeof g === 'object') ? g : {};
-          const vp = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)))
-            ? Math.min(99, Math.max(0, Math.round(Number(v)))) : null;
+          const sc = v => (v !== null && v !== undefined && v !== '' && typeof v !== 'object' && Number.isFinite(Number(v)))
+            ? Math.min(20, Math.max(0, Math.round(Number(v)))) : null;
           const tr = v => (Number(v) > 0 ? 1 : (Number(v) < 0 ? -1 : 0));
           const turns = [];
           for (let k = 0; k < TURNS; k++) {
-            const tt = (Array.isArray(g.turns) && g.turns[k] && typeof g.turns[k] === 'object') ? g.turns[k] : {};
-            turns.push({ us: vp(tt.us), opp: vp(tt.opp) });
+            turns.push(sc(Array.isArray(g.turns) ? g.turns[k] : null)); // older victory-point entries are dropped
           }
           return {
             slot: (Number.isInteger(g.slot) && g.slot >= 0) ? g.slot : i,
@@ -92,7 +91,8 @@
               ? Math.min(20, Math.max(0, Math.round(Number(g.points)))) : null,
             turns,
             turn: (Number.isInteger(g.turn) && g.turn >= 0 && g.turn <= TURNS) ? g.turn : 0,
-            trendUs: tr(g.trendUs)
+            trendUs: tr(g.trendUs),
+            ts: (Number.isFinite(Number(g.ts)) && Number(g.ts) > 0) ? Math.round(Number(g.ts)) : 0
           };
         })
       }));
@@ -829,6 +829,7 @@
 
   function flushPendingNow() {
     if (shared.enabled && hasPendingWrites() && !shared.writing) flushSharedWrites({ keepalive: true });
+    if (shared.enabled && Object.keys(trackerSync.dirty).length && !trackerSync.writing) flushTrackerGames({ keepalive: true });
   }
 
   async function publishSharedTeam(silent) {
@@ -888,10 +889,13 @@
     clearInterval(shared.pollTimer);
     shared.pollTimer = setInterval(() => {
       if (hasPendingWrites() && !shared.writing) flushSharedWrites();
+      if (Object.keys(trackerSync.dirty).length && !trackerSync.writing) flushTrackerGames();
       if (document.hidden) return;
-      if (shared.role === 'captain') refreshSharedPlayers(true);
-      else { loadSharedTeam(true); loadSharedPlayer(true); }
+      if (shared.role === 'captain') { refreshSharedPlayers(true); pullTrackerCaptain(); }
+      else { loadSharedTeam(true); loadSharedPlayer(true); pullTrackerPlayer(); }
     }, 6000);
+    if (shared.role === 'captain') { queueTrackerSync(); pullTrackerCaptain(); }
+    else pullTrackerPlayer();
   }
 
   function queueSharedWrite() {
@@ -1085,6 +1089,12 @@
     }
   };
 
+  const MY_GAME_META = {
+    kicker: 'Live game',
+    title: 'My game',
+    subtitle: 'Track your game turn by turn. Your captain sees every update live.'
+  };
+
   const TEAM_MATRIX_META = {
     kicker: 'Team view',
     title: 'Team matrix',
@@ -1102,16 +1112,21 @@
     if (lab) lab.textContent = viewer ? 'Team matrix' : 'Captain dashboard';
     if (desc) desc.textContent = viewer ? 'Whole team vs opponents' : 'Team overview';
     const tn = document.querySelector('.nav-item[data-view="tracker-view"]');
-    if (tn) tn.hidden = viewer;
+    const tl = tn && tn.querySelector('.nav-label'), td = tn && tn.querySelector('.nav-desc');
+    if (tl) tl.textContent = viewer ? 'My game' : 'Game tracker';
+    if (td) td.textContent = viewer ? 'Live, shared with captain' : 'Round results';
+    const tv = $('tracker-view');
+    if (tv) tv.classList.toggle('role-player', viewer);
   }
 
   function showView(viewId) {
     if (viewId !== 'captain-view' && captainFs.on) setCaptainFullscreen(false);
     applyRoleUI();
-    if (viewId === 'tracker-view' && isTeamViewer()) viewId = 'player-view';
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === viewId));
     document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === viewId));
-    const meta = (viewId === 'captain-view' && isTeamViewer()) ? TEAM_MATRIX_META : (VIEW_META[viewId] || VIEW_META['player-view']);
+    const meta = (viewId === 'captain-view' && isTeamViewer()) ? TEAM_MATRIX_META
+      : (viewId === 'tracker-view' && isTeamViewer()) ? MY_GAME_META
+      : (VIEW_META[viewId] || VIEW_META['player-view']);
     $('page-kicker').textContent = meta.kicker;
     $('page-title').textContent = meta.title;
     $('page-subtitle').textContent = meta.subtitle;
@@ -2446,10 +2461,10 @@
 
   function blankTurns() {
     const a = [];
-    for (let i = 0; i < TURNS; i++) a.push({ us: null, opp: null });
+    for (let i = 0; i < TURNS; i++) a.push(null);
     return a;
   }
-  function blankGame(i) { return { slot: i, oppArmy: '', oppPlayer: '', points: null, turns: blankTurns(), turn: 0, trendUs: 0 }; }
+  function blankGame(i) { return { slot: i, oppArmy: '', oppPlayer: '', points: null, turns: blankTurns(), turn: 0, trendUs: 0, ts: 0 }; }
 
   function newTrackerRound(num) {
     const games = [];
@@ -2457,7 +2472,238 @@
     return { id: uid() + Math.random().toString(36).slice(2, 5), name: 'Round ' + num, opponent: '', games };
   }
 
-  function trackerSave() { showSaving(); persist(); }
+  function trackerSave() { showSaving(); persist(); queueTrackerSync(); }
+
+  // ---- Live tracker sync (table: tracker_sync, see SUPABASE_TRACKER.sql) ----
+  // kind 'round' / round_id 'active': pairings + scoring settings, published by the captain.
+  // kind 'game'  / round_id <id> / player_key: one game's progress, written by that player or the captain.
+  // Each game carries a logical timestamp; the newest edit wins.
+  const trackerSync = {
+    unavailable: false, live: false, activeId: '', maxTs: 0,
+    dirty: {}, seeded: {}, writing: false, pulling: false,
+    timer: null, retryTimer: null, lastPubHash: ''
+  };
+
+  function tsNow() {
+    const n = Math.max(Date.now(), trackerSync.maxTs + 1);
+    trackerSync.maxTs = n;
+    return n;
+  }
+  function setTrackerNote(msg, isError) {
+    const el = $('tracker-sync-note');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.classList.toggle('is-error', !!isError);
+  }
+  function renderTrackerIfVisible() {
+    const v = $('tracker-view');
+    if (v && v.classList.contains('active')) renderTracker();
+  }
+  function handleTrackerError(e) {
+    const msg = String((e && e.message) || e);
+    console.warn('Tracker sync failed', e);
+    if (/Supabase 404|PGRST205|42P01|does not exist/i.test(msg)) {
+      trackerSync.unavailable = true;
+      setTrackerNote('Live tracker sync isn’t set up yet. Run SUPABASE_TRACKER.sql in the Supabase SQL editor, then reload.', true);
+      renderTrackerIfVisible();
+    } else {
+      setTrackerNote('Live sync hiccup, retrying…', true);
+    }
+  }
+
+  function trackerIndices(round) {
+    if (isTeamViewer()) return [ownGameIndex(round)];
+    const a = [];
+    for (let i = 0; i < state.format; i++) a.push(i);
+    return a;
+  }
+  function ownGameIndex(round) {
+    const slot = slotFromPlayerKey(shared.playerKey);
+    const i = round.games.findIndex((g, k) => slotFor(g, k) === slot);
+    return i >= 0 ? i : Math.min(Math.max(slot, 0), state.format - 1);
+  }
+  function gameHasProgress(g) {
+    return Number.isFinite(g.points) || (g.turn || 0) > 0 || (g.trendUs || 0) !== 0 ||
+      (Array.isArray(g.turns) && g.turns.some(v => Number.isFinite(v)));
+  }
+  function gameProgress(g) {
+    return { ts: g.ts || 0, turns: g.turns, turn: g.turn || 0, trendUs: g.trendUs || 0, points: Number.isFinite(g.points) ? g.points : null };
+  }
+
+  // Called whenever a game is edited here: stamp it and queue it for upload.
+  function markGameDirty(round, i, keepTs) {
+    const g = round.games[i];
+    if (!g) return;
+    const slot = slotFor(g, i);
+    if (isTeamViewer() && slot !== slotFromPlayerKey(shared.playerKey)) return;
+    if (!keepTs || !g.ts) g.ts = tsNow();
+    const key = round.id + '|' + slot;
+    trackerSync.dirty[key] = (trackerSync.dirty[key] || 0) + 1;
+  }
+
+  function queueTrackerSync() {
+    if (!shared.enabled || trackerSync.unavailable) return;
+    clearTimeout(trackerSync.timer);
+    trackerSync.timer = setTimeout(runTrackerSync, 500);
+  }
+  async function runTrackerSync(opts) {
+    trackerSync.timer = null;
+    if (!shared.enabled || trackerSync.unavailable) return;
+    if (shared.role === 'captain') await publishTrackerRound();
+    await flushTrackerGames(opts);
+  }
+
+  function trackerRoundPayload(round) {
+    const t = state.tracker;
+    return {
+      id: round.id, name: round.name || '', opponent: round.opponent || '', format: state.format,
+      games: round.games.slice(0, state.format).map((g, i) => ({ slot: slotFor(g, i), oppArmy: g.oppArmy || '', oppPlayer: g.oppPlayer || '' })),
+      settings: { predicted: t.predicted, unrated: t.unrated, trendPts: t.trendPts },
+      ts: Date.now()
+    };
+  }
+  async function publishTrackerRound() {
+    if (!shared.enabled || shared.role !== 'captain' || trackerSync.unavailable) return;
+    const round = ensureTrackerRound();
+    const data = trackerRoundPayload(round);
+    const h = sharedHash(Object.assign({}, data, { ts: 0 }));
+    if (h === trackerSync.lastPubHash) return;
+    try {
+      await sbFetch('tracker_sync', {
+        method: 'POST',
+        prefer: 'resolution=merge-duplicates,return=minimal',
+        body: JSON.stringify({ team_code: shared.teamCode, kind: 'round', round_id: 'active', player_key: '', data, updated_at: new Date().toISOString() })
+      });
+      trackerSync.lastPubHash = h;
+      setTrackerNote('Live · players can see this round');
+    } catch (e) { handleTrackerError(e); }
+  }
+
+  async function flushTrackerGames(opts) {
+    if (!shared.enabled || trackerSync.unavailable || trackerSync.writing) return;
+    const keys = Object.keys(trackerSync.dirty);
+    if (!keys.length) return;
+    clearTimeout(trackerSync.retryTimer); trackerSync.retryTimer = null;
+    trackerSync.writing = true;
+    let failed = false;
+    try {
+      for (const key of keys) {
+        const cut = key.lastIndexOf('|');
+        const roundId = key.slice(0, cut), slot = Number(key.slice(cut + 1));
+        const round = state.tracker.rounds.find(r => r.id === roundId);
+        const idx = round ? round.games.findIndex((g, i) => slotFor(g, i) === slot) : -1;
+        if (idx < 0) { delete trackerSync.dirty[key]; continue; }
+        const v = trackerSync.dirty[key];
+        try {
+          await sbFetch('tracker_sync', {
+            method: 'POST',
+            prefer: 'resolution=merge-duplicates,return=minimal',
+            keepalive: !!(opts && opts.keepalive),
+            body: JSON.stringify({ team_code: shared.teamCode, kind: 'game', round_id: roundId, player_key: playerKeyForSlot(slot), data: gameProgress(round.games[idx]), updated_at: new Date().toISOString() })
+          });
+          if (trackerSync.dirty[key] === v) delete trackerSync.dirty[key];
+        } catch (e) { failed = true; handleTrackerError(e); break; }
+      }
+    } finally { trackerSync.writing = false; }
+    if (failed) {
+      if (!trackerSync.unavailable) trackerSync.retryTimer = setTimeout(flushTrackerGames, 5000);
+    } else if (Object.keys(trackerSync.dirty).length) {
+      trackerSync.timer = setTimeout(runTrackerSync, 300);
+    } else {
+      setTrackerNote('Live · synced ' + new Date().toLocaleTimeString());
+    }
+  }
+
+  // Apply a remote game row if it is newer than ours and we have no unsent edits for it.
+  function applyRemoteGame(round, slot, data) {
+    const idx = round.games.findIndex((g, i) => slotFor(g, i) === slot);
+    if (idx < 0) return false;
+    if (trackerSync.dirty[round.id + '|' + slot]) return false;
+    const g = round.games[idx];
+    const rts = Number(data.ts) || 0;
+    trackerSync.maxTs = Math.max(trackerSync.maxTs, rts);
+    if (rts <= (g.ts || 0)) return false;
+    const n = normalizeTracker({ rounds: [{ id: 'x', games: [Object.assign({}, data, { slot })] }] }).rounds[0].games[0];
+    g.turns = n.turns; g.turn = n.turn; g.trendUs = n.trendUs; g.points = n.points; g.ts = rts;
+    return true;
+  }
+
+  // Players: adopt the captain's active round (pairings + scoring settings).
+  function applyTrackerRound(d) {
+    const t = state.tracker;
+    let changed = false;
+    let round = t.rounds.find(r => r.id === d.id);
+    if (!round) { round = { id: String(d.id), name: '', opponent: '', games: [] }; t.rounds.push(round); changed = true; }
+    while (round.games.length < state.format) round.games.push(blankGame(round.games.length));
+    const name = String(d.name || '').slice(0, 40), opp = String(d.opponent || '').slice(0, 60);
+    if (round.name !== name || round.opponent !== opp) { round.name = name; round.opponent = opp; changed = true; }
+    (Array.isArray(d.games) ? d.games : []).slice(0, 8).forEach((pg, i) => {
+      const g = round.games[i] || (round.games[i] = blankGame(i));
+      const slot = (pg && Number.isInteger(pg.slot) && pg.slot >= 0) ? pg.slot : i;
+      const army = String((pg && pg.oppArmy) || ''), op = String((pg && pg.oppPlayer) || '').slice(0, 60);
+      if (g.slot !== slot || g.oppArmy !== army || g.oppPlayer !== op) { g.slot = slot; g.oppArmy = army; g.oppPlayer = op; changed = true; }
+    });
+    if (d.settings && typeof d.settings === 'object') {
+      const s = normalizeTracker({ predicted: d.settings.predicted, unrated: d.settings.unrated, trendPts: d.settings.trendPts });
+      if (JSON.stringify([s.predicted, s.unrated, s.trendPts]) !== JSON.stringify([t.predicted, t.unrated, t.trendPts])) {
+        t.predicted = s.predicted; t.unrated = s.unrated; t.trendPts = s.trendPts; changed = true;
+      }
+    }
+    if (t.activeRound !== round.id) { t.activeRound = round.id; changed = true; }
+    trackerSync.activeId = round.id;
+    return changed;
+  }
+
+  async function pullTrackerPlayer() {
+    if (!shared.enabled || shared.role !== 'player' || trackerSync.unavailable || trackerSync.pulling) return;
+    trackerSync.pulling = true;
+    try {
+      const team = encodeURIComponent(shared.teamCode);
+      const rr = await sbFetch('tracker_sync?select=data&team_code=eq.' + team + '&kind=eq.round&round_id=eq.active');
+      const rdata = rr && rr[0] && rr[0].data;
+      trackerSync.live = true;
+      if (!rdata || !rdata.id) { setTrackerNote('Waiting for your captain to start a round'); renderTrackerIfVisible(); return; }
+      let gdata = null;
+      const gr = await sbFetch('tracker_sync?select=data&team_code=eq.' + team + '&kind=eq.game&round_id=eq.' + encodeURIComponent(rdata.id) + '&player_key=eq.' + encodeURIComponent(shared.playerKey));
+      if (gr && gr[0] && gr[0].data) gdata = gr[0].data;
+      if (userIsEditing()) return;
+      let changed = applyTrackerRound(rdata);
+      const round = state.tracker.rounds.find(r => r.id === rdata.id);
+      if (gdata && round && applyRemoteGame(round, slotFromPlayerKey(shared.playerKey), gdata)) changed = true;
+      setTrackerNote('Live · updated ' + new Date().toLocaleTimeString());
+      if (changed) { persist(); renderTrackerIfVisible(); }
+    } catch (e) { handleTrackerError(e); }
+    finally { trackerSync.pulling = false; }
+  }
+
+  // Captain: pull every player's progress for the active round.
+  async function pullTrackerCaptain() {
+    if (!shared.enabled || shared.role !== 'captain' || trackerSync.unavailable || trackerSync.pulling) return;
+    trackerSync.pulling = true;
+    try {
+      const round = ensureTrackerRound();
+      const rows = await sbFetch('tracker_sync?select=player_key,data&team_code=eq.' + encodeURIComponent(shared.teamCode) + '&kind=eq.game&round_id=eq.' + encodeURIComponent(round.id));
+      trackerSync.live = true;
+      if (userIsEditing()) return;
+      let changed = false;
+      const have = new Set();
+      (rows || []).forEach(r => {
+        const slot = slotFromPlayerKey(r.player_key);
+        have.add(slot);
+        if (applyRemoteGame(round, slot, r.data || {})) changed = true;
+      });
+      // First contact: upload progress the captain already logged that the server doesn't have yet.
+      round.games.forEach((g, i) => {
+        const slot = slotFor(g, i);
+        const k = round.id + '|' + slot;
+        if (!have.has(slot) && gameHasProgress(g) && !trackerSync.seeded[k]) { trackerSync.seeded[k] = true; markGameDirty(round, i, true); }
+      });
+      if (Object.keys(trackerSync.dirty).length) queueTrackerSync();
+      setTrackerNote('Live · updated ' + new Date().toLocaleTimeString());
+      if (changed) { persist(); renderTrackerIfVisible(); }
+    } catch (e) { handleTrackerError(e); }
+    finally { trackerSync.pulling = false; }
+  }
 
   function trackerWinDiff() {
     const v = state.tracker.winDiff[state.format];
@@ -2472,6 +2718,14 @@
 
   function ensureTrackerRound() {
     const t = state.tracker;
+    if (isTeamViewer()) {
+      // Players only ever see the round their captain has published.
+      const pr = t.rounds.find(x => x.id === trackerSync.activeId);
+      if (pr) { while (pr.games.length < state.format) pr.games.push(blankGame(pr.games.length)); return pr; }
+      const games = [];
+      for (let i = 0; i < state.format; i++) games.push(blankGame(i));
+      return { id: '', name: '', opponent: '', games };
+    }
     if (t.rounds.length === 0) {
       const r = newTrackerRound(1);
       t.rounds.push(r);
@@ -2495,60 +2749,36 @@
     return (Number.isInteger(g.slot) && g.slot >= 0 && g.slot < state.myTeam.length) ? g.slot : i;
   }
 
-  // Victory points logged per turn. Only the first `upTo` turns count (used for the history chart).
-  function turnStats(g, upTo) {
+  // Each turn box holds our running score for the game (out of 20) after that turn.
+  function turnScores(g) {
     const turns = Array.isArray(g.turns) ? g.turns : [];
     let logged = 0;
-    for (let i = 0; i < TURNS; i++) {
-      const tt = turns[i];
-      if (tt && (Number.isFinite(tt.us) || Number.isFinite(tt.opp))) logged = i + 1;
-    }
-    const n = Math.min(logged, upTo === undefined ? TURNS : upTo);
-    let us = 0, opp = 0, complete = true;
-    for (let i = 0; i < TURNS; i++) {
-      const tt = turns[i] || {};
-      if (!Number.isFinite(tt.us) || !Number.isFinite(tt.opp)) complete = false;
-      if (i < n) { us += Number.isFinite(tt.us) ? tt.us : 0; opp += Number.isFinite(tt.opp) ? tt.opp : 0; }
-    }
-    return { k: n, logged, us, opp, diff: us - opp, complete };
+    for (let i = 0; i < TURNS; i++) if (Number.isFinite(turns[i])) logged = i + 1;
+    return { logged, complete: Number.isFinite(turns[TURNS - 1]) };
   }
 
-  // VP difference -> shift away from 10-10 on the 20-point scale (default: 5-VP bands, max 10)
-  function diffToShift(diff, step) {
-    const a = Math.abs(diff);
-    if (a <= step) return 0;
-    const s = Math.min(10, Math.ceil((a - step) / step));
-    return diff < 0 ? -s : s;
-  }
-  // Middle of the VP band that a matrix prediction corresponds to (so 13 points maps back to 13)
-  function expectedDiff(points, step) {
-    const s = points - 10;
-    return s === 0 ? 0 : Math.sign(s) * step * (Math.abs(s) + 0.5);
+  // Score as of turn t: the latest turn score at or before t, otherwise the matrix prediction.
+  function scoreAtTurn(g, pr, t) {
+    const turns = Array.isArray(g.turns) ? g.turns : [];
+    for (let i = Math.min(t, TURNS) - 1; i >= 0; i--) if (Number.isFinite(turns[i])) return turns[i];
+    return pr.points;
   }
 
-  // Projected final game score for our player after `n` logged turns.
-  // Starts at the matrix prediction and leans more on the real VP pace with every turn played.
-  // `live` adds the trend arrow, which only affects turns still to come after the selected current turn.
-  function projectedPoints(g, pr, n, live) {
-    const step = state.tracker.vpStep;
-    const ts = turnStats(g, n);
-    const E = expectedDiff(pr.points, step);
-    const w = ts.k / TURNS;
-    const rate = (1 - w) * (E / TURNS) + (ts.k > 0 ? w * (ts.diff / ts.k) : 0);
-    const elapsed = live ? Math.max(ts.k, (g.turn || 0) - 1) : ts.k;
-    const future = TURNS - elapsed;
-    const trend = live ? (g.trendUs || 0) : 0;
-    const projDiff = ts.diff + (TURNS - ts.k) * rate + trend * state.tracker.trendVp * future;
-    return { projDiff, us: Math.min(GAME_POINTS, Math.max(0, 10 + diffToShift(projDiff, step))) };
+  // Current projected final score: the latest turn score (or the matrix prediction before turn 1),
+  // nudged by the trend arrow for every turn still to come after the current turn.
+  function projectedPoints(g, pr) {
+    const ts = turnScores(g);
+    const base = scoreAtTurn(g, pr, TURNS);
+    const elapsed = Math.max(ts.logged, (g.turn || 0) - 1);
+    const adj = (g.trendUs || 0) * state.tracker.trendPts * (TURNS - elapsed);
+    return Math.min(GAME_POINTS, Math.max(0, Math.round(base + adj)));
   }
 
   function gameResult(g, i) {
     const slot = slotFor(g, i);
     const pr = predictionFor(slot, g.oppArmy);
-    const ts = turnStats(g);
-    const proj = ts.complete
-      ? Math.min(GAME_POINTS, Math.max(0, 10 + diffToShift(ts.diff, state.tracker.vpStep)))
-      : projectedPoints(g, pr, TURNS, true).us;
+    const ts = turnScores(g);
+    const proj = projectedPoints(g, pr);
     const typed = Number.isFinite(g.points);
     const turn = Math.max(ts.logged, g.turn || 0);
     let source;
@@ -2557,8 +2787,8 @@
     else if (turn > 0) source = 'projected';
     else source = (g.trendUs || 0) !== 0 ? 'trend' : 'matrix';
     const us = typed ? Math.min(GAME_POINTS, Math.max(0, g.points)) : proj;
-    return { slot, pr, final: typed || ts.complete, source, us, them: GAME_POINTS - us, proj, turn, k: ts.logged,
-      vp: { us: ts.us, opp: ts.opp, diff: ts.diff } };
+    const last = ts.logged > 0 ? g.turns[ts.logged - 1] : null;
+    return { slot, pr, final: typed || ts.complete, source, us, them: GAME_POINTS - us, proj, turn, k: ts.logged, last };
   }
 
   function gameStatusText(r) {
@@ -2575,15 +2805,16 @@
   }
 
   function roundTotals(round) {
-    const n = state.format;
+    const idxs = trackerIndices(round);
+    const n = idxs.length;
     let us = 0, them = 0, finals = 0, cur = 0;
-    for (let i = 0; i < n; i++) {
+    for (const i of idxs) {
       const r = gameResult(round.games[i] || blankGame(i), i);
       us += r.us; them += r.them; if (r.final) finals++;
       if (r.turn > cur) cur = r.turn;
     }
     const total = n * GAME_POINTS;
-    const wd = trackerWinDiff();
+    const wd = n === 1 ? 1 : trackerWinDiff(); // a single game is simply won, drawn or lost
     const diff = us - them;
     const result = diff >= wd ? 'win' : (diff <= -wd ? 'loss' : 'draw');
     const winLine = Math.ceil((total + wd) / 2);
@@ -2601,9 +2832,9 @@
     for (let turn = 0; turn <= t.cur; turn++) {
       if (turn === t.cur) { pts.push(t.us); continue; }
       let us = 0;
-      for (let i = 0; i < state.format; i++) {
+      for (const i of trackerIndices(round)) {
         const g = round.games[i] || blankGame(i);
-        us += projectedPoints(g, predictionFor(slotFor(g, i), g.oppArmy), turn, false).us;
+        us += scoreAtTurn(g, predictionFor(slotFor(g, i), g.oppArmy), turn);
       }
       pts.push(us);
     }
@@ -2665,7 +2896,7 @@
     const close = (y(t.lossLine) - y(t.winLine)) < 12;
     s += `<text class="tc-line-label-win" x="${W - R + 6}" y="${y(t.winLine) + (close ? -1 : 3)}">Win ${t.winLine}+</text>`;
     s += `<text class="tc-line-label-loss" x="${W - R + 6}" y="${y(t.lossLine) + (close ? 10 : 3)}">Loss ${t.lossLine}−</text>`;
-    s += `<text class="tc-label" x="${xUs + bw / 2}" y="${H - 34}" text-anchor="middle">Your team</text>`;
+    s += `<text class="tc-label" x="${xUs + bw / 2}" y="${H - 34}" text-anchor="middle">${t.n === 1 ? 'You' : 'Your team'}</text>`;
     s += `<text class="tc-label" x="${xThem + bw / 2}" y="${H - 34}" text-anchor="middle">Opponent</text>`;
     s += `<text class="tc-value" x="${xUs + bw / 2}" y="${H - 11}" text-anchor="middle">${t.us}</text>`;
     s += `<text class="tc-value" x="${xThem + bw / 2}" y="${H - 11}" text-anchor="middle">${t.them}</text>`;
@@ -2687,10 +2918,9 @@
     return `<div class="trend-group"><span class="trend-name">${esc(name)} trend</span>${btn(-1, '−', 'trend-down', 'down')}${btn(1, '+', 'trend-up', 'up')}</div>`;
   }
 
-  function vpSummaryText(r) {
-    if (r.k === 0) return 'No turns logged yet';
-    const d = r.vp.diff;
-    return `VP ${r.vp.us} – ${r.vp.opp} (${d > 0 ? '+' : ''}${d}) after turn ${r.k}`;
+  function scoreSummaryText(r) {
+    if (r.k === 0) return 'No turn scores yet';
+    return `After turn ${r.k}: ${r.last} – ${GAME_POINTS - r.last}`;
   }
 
   function renderTrackerGames(round) {
@@ -2698,7 +2928,8 @@
       `<option value="${k}">${esc(p.name || ('Player ' + (k + 1)))} (${esc(p.army || 'no army')})</option>`).join('');
     const wrap = $('tracker-games');
     let html = '';
-    for (let i = 0; i < state.format; i++) {
+    const viewer = isTeamViewer();
+    for (const i of trackerIndices(round)) {
       const g = round.games[i];
       const r = gameResult(g, i);
       const armies = state.factions.includes(g.oppArmy) || !g.oppArmy ? state.factions : [g.oppArmy, ...state.factions];
@@ -2709,11 +2940,13 @@
       else if (r.pr.rated) pred = `<span class="cell-pill cell-${esc(ratingClass(r.pr.id))}">${esc(ratingLabel(r.pr.id))}</span><span>predicts ${r.pr.points} points</span>`;
       else pred = `<span class="cell-pill cell-unknown">No rating</span><span>defaults to ${r.pr.points} points</span>`;
       const ourName = (state.myTeam[r.slot] && state.myTeam[r.slot].name) || ('Player ' + (r.slot + 1));
+      const staticFields = `<div class="tg-static">
+            <div><span class="field-label">You</span><strong>${esc(ourName)}</strong> <span class="muted">${esc((state.myTeam[r.slot] && state.myTeam[r.slot].army) || '')}</span></div>
+            <div><span class="field-label">Opponent</span><strong>${esc(g.oppArmy || 'Not set yet')}</strong>${g.oppPlayer ? ` <span class="muted">${esc(g.oppPlayer)}</span>` : ''}</div>
+          </div>`;
       let grid = '<span></span>' + g.turns.map((_, k) => `<span class="tg-turn-h${(g.turn || 0) === k + 1 ? ' is-current-turn' : ''}" data-t="${k}">T${k + 1}</span>`).join('');
-      ['us', 'opp'].forEach(side => {
-        grid += `<span class="tg-side">${side === 'us' ? 'You' : 'Opp'}</span>` + g.turns.map((tt, k) =>
-          `<input class="input${(g.turn || 0) === k + 1 ? ' is-current-turn' : ''}" type="number" inputmode="numeric" min="0" max="99" step="1" data-f="turn" data-t="${k}" data-side="${side}" aria-label="Turn ${k + 1} ${side === 'us' ? 'your' : 'opponent'} victory points" value="${Number.isFinite(tt[side]) ? tt[side] : ''}" />`).join('');
-      });
+      grid += '<span class="tg-side">Score</span>' + g.turns.map((v, k) =>
+        `<input class="input${(g.turn || 0) === k + 1 ? ' is-current-turn' : ''}" type="number" inputmode="numeric" min="0" max="20" step="1" data-f="turn" data-t="${k}" aria-label="Turn ${k + 1} score out of 20" value="${Number.isFinite(v) ? v : ''}" />`).join('');
       html += `
         <div class="tracker-game" data-idx="${i}">
           <div class="tg-head">
@@ -2726,14 +2959,14 @@
               <button type="button" class="btn btn-ghost btn-small" data-act="fill-projection">Fill ${r.proj} – ${GAME_POINTS - r.proj}</button>
             </div>
           </div>
-          <div class="tg-fields">
+          ${viewer ? staticFields : `<div class="tg-fields">
             <label class="field"><span class="field-label">Your player</span>
               <select class="input" data-f="slot">${slotOpts.replace(`value="${r.slot}"`, `value="${r.slot}" selected`)}</select></label>
             <label class="field"><span class="field-label">Opponent army</span>
               <select class="input" data-f="oppArmy">${armyOpts}</select></label>
             <label class="field"><span class="field-label">Opponent player</span>
               <input class="input" type="text" data-f="oppPlayer" maxlength="60" placeholder="Optional" value="${esc(g.oppPlayer || '')}" /></label>
-          </div>
+          </div>`}
           <div class="tg-score-row">
             <div class="tg-pred">${pred}</div>
             <label class="field"><span class="field-label">Final points (0–20)</span>
@@ -2745,8 +2978,8 @@
           </div>
           <div class="tg-turns">
             <div class="tg-turns-head">
-              <span class="tg-sub">Turns · victory points</span>
-              <span class="tg-vp">${vpSummaryText(r)}</span>
+              <span class="tg-sub">Score after each turn</span>
+              <span class="tg-vp">${scoreSummaryText(r)}</span>
               <button type="button" class="btn btn-ghost btn-small" data-act="clear-turns">Clear turns</button>
             </div>
             <div class="tg-turn-grid">${grid}</div>
@@ -2785,7 +3018,6 @@
     const t = state.tracker;
     const n = state.format, total = n * GAME_POINTS, wd = trackerWinDiff();
     const winLine = Math.ceil((total + wd) / 2);
-    const step = t.vpStep;
     let html = `<p class="settings-note">A round is won when a team finishes at least ${wd} points ahead, which means ${winLine}+ of ${total} points (${total - winLine} or fewer is a loss). Anything closer is a draw.</p>
       <div class="settings-grid">
         <label class="field"><span class="field-label">Win differential (${n}-man)</span>
@@ -2801,12 +3033,10 @@
         <input class="input" type="number" min="0" max="20" step="1" data-setting="unrated" value="${t.unrated}" /></label>
       </div>
       <p class="settings-heading">Turn tracking</p>
-      <p class="settings-note">Victory points convert to the 20-point scale in ${step}-VP bands: a gap of up to ${step} VP is 10–10, ${step + 1}–${step * 2} VP is 11–9, and so on up to 20–0. Until all five turns are in, a game is projected from its matrix prediction and the VP pace so far (the more turns played, the more the pace counts). The trend arrow shifts the projection by the VP value below for every turn still to come after the current turn.</p>
+      <p class="settings-note">Each turn box holds your running score for the game out of 20 (the opponent gets the rest). The projection is the latest turn score, or the matrix prediction before turn 1. The trend arrow adds or subtracts the amount below for every turn still to come after the current turn. Fill banks the current projection into the current turn's box, moves on to the next turn and clears the arrow. A game is final once its turn 5 box has a score.</p>
       <div class="settings-grid">
-        <label class="field"><span class="field-label">VP gap per game point</span>
-          <input class="input" type="number" min="1" max="20" step="1" data-setting="vpStep" value="${step}" /></label>
-        <label class="field"><span class="field-label">Trend effect (VP per remaining turn)</span>
-          <input class="input" type="number" min="0" max="20" step="1" data-setting="trendVp" value="${t.trendVp}" /></label>
+        <label class="field"><span class="field-label">Trend effect (points per remaining turn)</span>
+          <input class="input" type="number" min="0" max="10" step="0.5" data-setting="trendPts" value="${t.trendPts}" /></label>
       </div>
       <button type="button" class="btn btn-ghost btn-small" data-setting="reset">Reset scoring defaults</button>`;
     $('tracker-settings-body').innerHTML = html;
@@ -2828,8 +3058,8 @@
     v.className = 'tracker-verdict verdict-' + t.result;
     const turnText = t.cur > 0 ? `furthest game on turn ${t.cur}` : 'no turns started';
     v.innerHTML = `<span class="verdict-label">${label}</span>
-      <span class="verdict-sub">${t.us} – ${t.them} · differential ${sign}${t.diff} · win or loss needs ±${t.wd} (${t.winLine}+ of ${t.total}) · ${t.finals} of ${t.n} games final · ${turnText}</span>`;
-    for (let i = 0; i < state.format; i++) {
+      <span class="verdict-sub">${t.us} – ${t.them} · differential ${sign}${t.diff} · win or loss needs ±${t.wd} (${t.winLine}+ of ${t.total}) · ${t.n === 1 ? (t.finals ? 'game final' : 'game in progress') : t.finals + ' of ' + t.n + ' games final'} · ${turnText}</span>`;
+    for (const i of trackerIndices(round)) {
       const row = document.querySelector(`.tracker-game[data-idx="${i}"]`);
       if (!row) continue;
       const g = round.games[i];
@@ -2848,7 +3078,7 @@
       });
       row.querySelector('.tg-split').innerHTML = `<strong>${r.us}</strong> – ${r.them}`;
       row.querySelector('.tg-bar-fill').style.width = ((r.us / GAME_POINTS) * 100) + '%';
-      row.querySelector('.tg-vp').textContent = vpSummaryText(r);
+      row.querySelector('.tg-vp').textContent = scoreSummaryText(r);
       const pts = row.querySelector('input[data-f="points"]');
       if (pts) pts.placeholder = String(r.us);
       row.querySelectorAll('.trend-btn').forEach(b => {
@@ -2858,11 +3088,36 @@
         b.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
     }
-    renderTrackerTabs(round);
-    renderTrackerSummary(round);
+    if (!isTeamViewer()) {
+      renderTrackerTabs(round);
+      renderTrackerSummary(round);
+    }
+  }
+
+  // Player screen: only their own game from the captain's active round.
+  function renderTrackerViewer() {
+    const round = state.tracker.rounds.find(r => r.id === trackerSync.activeId);
+    const wait = $('tracker-wait-panel'), banner = $('tracker-viewer-banner');
+    const live = document.querySelectorAll('#tracker-view .tracker-live-panel');
+    if (!round) {
+      wait.hidden = false; banner.hidden = true;
+      live.forEach(p => { p.hidden = true; });
+      $('tracker-wait-text').textContent = trackerSync.unavailable
+        ? 'Live tracking isn’t set up for this team yet. Ask your captain to run SUPABASE_TRACKER.sql in Supabase.'
+        : (trackerSync.live ? 'Waiting for your captain to start a round…' : 'Connecting to your captain…');
+      return;
+    }
+    wait.hidden = true; banner.hidden = false;
+    live.forEach(p => { p.hidden = false; });
+    while (round.games.length < state.format) round.games.push(blankGame(round.games.length));
+    const idx = ownGameIndex(round);
+    banner.textContent = (round.name || 'Round') + (round.opponent ? ' · vs ' + round.opponent : '') + ' · Game ' + (idx + 1);
+    renderTrackerGames(round);
+    renderTrackerDerived(round);
   }
 
   function renderTracker() {
+    if (isTeamViewer()) { renderTrackerViewer(); return; }
     const round = ensureTrackerRound();
     const nameEl = $('tracker-round-name'), oppEl = $('tracker-round-opp');
     if (document.activeElement !== nameEl) nameEl.value = round.name;
@@ -2924,7 +3179,8 @@
 
     $('tracker-reset-round').addEventListener('click', (e) => {
       twoStep(e.currentTarget, 'Click again to clear everything', () => {
-        activeRound().games.forEach(g => { g.points = null; g.turns = blankTurns(); g.turn = 0; g.trendUs = 0; });
+        const rd = activeRound();
+        rd.games.forEach((g, i) => { g.points = null; g.turns = blankTurns(); g.turn = 0; g.trendUs = 0; markGameDirty(rd, i); });
         trackerSave();
         renderTracker();
       });
@@ -2944,8 +3200,10 @@
     const games = $('tracker-games');
     const gameOf = (el) => {
       const i = Number(el.closest('.tracker-game').getAttribute('data-idx'));
-      const g = activeRound().games[i];
+      const round = activeRound();
+      const g = round.games[i];
       if (!Array.isArray(g.turns)) g.turns = blankTurns();
+      markGameDirty(round, i); // stamps the edit so the newest change wins when syncing
       return g;
     };
     games.addEventListener('change', (e) => {
@@ -2974,11 +3232,10 @@
         trackerSave();
         renderTrackerDerived();
       } else if (f === 'turn') {
-        const side = el.getAttribute('data-side') === 'opp' ? 'opp' : 'us';
         const k = Number(el.getAttribute('data-t'));
         const n = Number(el.value);
-        g.turns[k][side] = (el.value === '' || !Number.isFinite(n)) ? null : Math.min(99, Math.max(0, Math.round(n)));
-        const logged = turnStats(g).logged;
+        g.turns[k] = (el.value === '' || !Number.isFinite(n)) ? null : Math.min(GAME_POINTS, Math.max(0, Math.round(n)));
+        const logged = turnScores(g).logged;
         if ((g.turn || 0) < logged) g.turn = logged; // scoring turn 3 means the game is at least on turn 3
         trackerSave();
         renderTrackerDerived();
@@ -2997,7 +3254,13 @@
         trackerSave();
         renderTrackerDerived();
       } else if (act === 'fill-projection') {
-        g.points = gameResult(g, i).proj;
+        // Drop the current projection into the current turn's box (turn 1 if the game hasn't started),
+        // then move on to the next turn. The game only becomes final once the turn 5 box is filled.
+        const proj = gameResult(g, i).proj;
+        if (!(g.turn > 0)) g.turn = 1;
+        g.turns[g.turn - 1] = proj;
+        if (g.turn < TURNS) g.turn += 1;
+        g.trendUs = 0; // the trend is now part of the score, so don't count it twice
         trackerSave();
         renderTracker();
       } else if (act === 'trend') {
@@ -3017,8 +3280,7 @@
       if (!Number.isFinite(n)) { renderTracker(); return; }
       if (kind === 'winDiff') t().winDiff[state.format] = Math.min(state.format * GAME_POINTS, Math.max(1, Math.round(n)));
       else if (kind === 'unrated') t().unrated = Math.min(20, Math.max(0, Math.round(n)));
-      else if (kind === 'vpStep') t().vpStep = Math.min(20, Math.max(1, Math.round(n)));
-      else if (kind === 'trendVp') t().trendVp = Math.min(20, Math.max(0, Math.round(n)));
+      else if (kind === 'trendPts') t().trendPts = Math.min(10, Math.max(0, Math.round(n * 2) / 2));
       else if (kind === 'pred') t().predicted[el.getAttribute('data-id')] = Math.min(20, Math.max(0, Math.round(n)));
       trackerSave();
       renderTracker();
@@ -3027,7 +3289,7 @@
       const b = e.target.closest('button[data-setting="reset"]');
       if (!b) return;
       const d = defaultTracker();
-      t().winDiff = d.winDiff; t().predicted = d.predicted; t().unrated = d.unrated; t().vpStep = d.vpStep; t().trendVp = d.trendVp;
+      t().winDiff = d.winDiff; t().predicted = d.predicted; t().unrated = d.unrated; t().trendPts = d.trendPts;
       trackerSave();
       renderTracker();
     });
